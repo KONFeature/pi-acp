@@ -1,20 +1,20 @@
 {
-  "name": "pi-acp",
-  "version": "0.0.35",
-  "description": "ACP adapter for pi coding agent",
+  "name": "@konfeature/pi-acp",
+  "version": "0.0.35-konfeature.1",
+  "description": "ACP adapter for pi coding agent (fork of pi-acp running concurrent sessions on one connection)",
   "license": "MIT",
   "author": "Sergii Kozak <svkozak@gmail.com>",
   "repository": {
     "type": "git",
-    "url": "https://github.com/svkozak/pi-acp.git"
+    "url": "git+https://github.com/KONFeature/pi-acp.git"
   },
   "publishConfig": {
     "access": "public"
   },
   "bugs": {
-    "url": "https://github.com/svkozak/pi-acp/issues"
+    "url": "https://github.com/KONFeature/pi-acp/issues"
   },
-  "homepage": "https://github.com/svkozak/pi-acp#readme",
+  "homepage": "https://github.com/KONFeature/pi-acp#readme",
   "keywords": [
     "acp",
     "agent-client-protocol",

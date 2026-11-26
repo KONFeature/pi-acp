@@ -1,5 +1,7 @@
 # pi-acp
 
+> Fork of [svkozak/pi-acp](https://github.com/svkozak/pi-acp), published as [`@konfeature/pi-acp`](https://www.npmjs.com/package/@konfeature/pi-acp) (`npm install -g @konfeature/pi-acp`, same `pi-acp` binary). It runs several sessions at once on one connection: see [Concurrent sessions](#concurrent-sessions).
+
 ACP ([Agent Client Protocol](https://agentclientprotocol.com/overview/introduction)) adapter for [`pi`](https://github.com/earendil-works/pi) coding agent (fka shitty coding agent).
 
 `pi-acp` communicates **ACP JSON-RPC 2.0 over stdio** to an ACP client (e.g. Zed editor) and spawns `pi --mode rpc`, bridging requests/events between the two.
