@@ -21,7 +21,9 @@ import {
   type SetSessionModeResponse,
   type StopReason,
   type DeleteSessionRequest,
-  type DeleteSessionResponse
+  type DeleteSessionResponse,
+  type CloseSessionRequest,
+  type CloseSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
@@ -265,7 +267,8 @@ export class PiAcpAgent implements ACPAgent {
           // **UNSTABLE** ACP capability used by Zed's codex-acp adapter.
           // Enables a native session picker in clients that support it.
           list: {},
-          delete: {}
+          delete: {},
+          close: {}
         }
       }
     }
@@ -376,12 +379,10 @@ export class PiAcpAgent implements ACPAgent {
     if (preludeText)
       session.setStartupInfo(preludeText)
 
-      // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
-      // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
-      // It does NOT affect other client windows because they run in separate agent processes.
-      //
+      // Free the pi processes of sessions the client left idle without closing them. Busy
+      // sessions keep running: one connection can run several sessions at once.
       // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    ;(this.sessions as any).evictIdleSessions?.(session.sessionId)
 
     const response = {
       sessionId: session.sessionId,
@@ -962,9 +963,9 @@ export class PiAcpAgent implements ACPAgent {
     const { configOptions, models, modes } = configuration
     const fileCommands = loadSlashCommands(params.cwd)
 
-    // Policy: within a single ACP connection (one Zed window), keep only one live pi subprocess.
+    // Same policy as session/new: idle sessions are freed, busy ones keep running.
     // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    ;(this.sessions as any).evictIdleSessions?.(session.sessionId)
 
     // (Optional) ensure mapping stays fresh.
     this.store.upsert({
@@ -1118,7 +1119,27 @@ export class PiAcpAgent implements ACPAgent {
     return response
   }
 
+  /**
+   * Stop the session's pi process, if running. Its turn ends as `cancelled`; the session
+   * file stays, so session/load (or a later prompt) restores it.
+   */
+  private closeLiveSession(sessionId: string): void {
+    const session = this.sessions.maybeGet(sessionId)
+    if (!session) return
+    // Only the synchronous part matters (mark cancelled, drop the queue): killing pi stops
+    // the work, and the abort request then fails with the process.
+    void session.cancel().catch(() => {})
+    this.sessions.close(sessionId)
+  }
+
+  async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.closeLiveSession(params.sessionId)
+    return {}
+  }
+
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    this.closeLiveSession(params.sessionId)
+
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 

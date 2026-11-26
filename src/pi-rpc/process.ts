@@ -97,6 +97,14 @@ export type PiSessionStats = {
   contextUsage?: PiContextUsage | null
 }
 
+export type PiExitInfo = {
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
+/** How long to wait for pi's stdout to drain after the process exits before reporting the exit. */
+const EXIT_DRAIN_TIMEOUT_MS = 2_000
+
 type SpawnParams = {
   cwd: string
   /** Optional override for `pi` executable name/path */
@@ -109,13 +117,23 @@ export class PiRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
+  private exitHandlers: Array<(info: PiExitInfo) => void> = []
   private readonly preludeLines: string[] = []
+  private exitInfo: PiExitInfo | null = null
+  private exitReported = false
+  private lastActivity = Date.now()
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
 
+    // Without a listener, a write to a dead pi (EPIPE) is an unhandled 'error' event that
+    // crashes the adapter and every other session with it. The failed write itself is
+    // reported through its callback.
+    child.stdin.on('error', () => {})
+
     const rl = readline.createInterface({ input: child.stdout })
     rl.on('line', line => {
+      this.lastActivity = Date.now()
       if (!line.trim()) return
       let msg: any
       try {
@@ -140,10 +158,17 @@ export class PiRpcProcess {
     })
 
     child.on('exit', (code, signal) => {
+      this.exitInfo = { code, signal }
       const err = new Error(`pi process exited (code=${code}, signal=${signal})`)
       for (const [, p] of this.pending) p.reject(err)
       this.pending.clear()
+
+      // Report once stdout is drained ('close'), so trailing events are handled first.
+      // A grandchild holding the pipe open must not delay it forever.
+      setTimeout(() => this.reportExit(), EXIT_DRAIN_TIMEOUT_MS).unref?.()
     })
+
+    child.on('close', () => this.reportExit())
 
     child.on('error', err => {
       for (const [, p] of this.pending) p.reject(err)
@@ -238,8 +263,54 @@ export class PiRpcProcess {
     }
   }
 
+  /**
+   * Called once when the pi process is gone, whatever the reason (crash, kill, dispose).
+   * Called right away (asynchronously) if it is already gone.
+   */
+  onExit(handler: (info: PiExitInfo) => void): () => void {
+    if (this.exitReported && this.exitInfo) {
+      const info = this.exitInfo
+      queueMicrotask(() => handler(info))
+      return () => {}
+    }
+    this.exitHandlers.push(handler)
+    return () => {
+      this.exitHandlers = this.exitHandlers.filter(h => h !== handler)
+    }
+  }
+
+  get exited(): boolean {
+    return this.exitInfo !== null
+  }
+
+  /** True while an RPC request is waiting for its response. */
+  hasPendingRequests(): boolean {
+    return this.pending.size > 0
+  }
+
+  /** Epoch ms of the last request sent to pi or line received from it. */
+  get lastActivityAt(): number {
+    return this.lastActivity
+  }
+
+  private reportExit(): void {
+    if (this.exitReported) return
+    this.exitReported = true
+    const info = this.exitInfo ?? { code: this.child.exitCode, signal: this.child.signalCode }
+    this.exitInfo = info
+    const handlers = this.exitHandlers
+    this.exitHandlers = []
+    for (const h of handlers) {
+      try {
+        h(info)
+      } catch {
+        // one handler failing must not skip the others
+      }
+    }
+  }
+
   dispose(signal: NodeJS.Signals | number = 'SIGTERM'): void {
-    if (this.child.killed) return
+    if (this.child.killed || this.exited) return
     try {
       this.child.kill(signal as any)
     } catch {
@@ -414,6 +485,11 @@ export class PiRpcProcess {
   }
 
   private writeLine(line: string): Promise<void> {
+    this.lastActivity = Date.now()
+    if (this.exited || this.child.stdin.destroyed || !this.child.stdin.writable) {
+      return Promise.reject(new Error('pi process is not running'))
+    }
+
     return new Promise<void>((resolve, reject) => {
       try {
         this.child.stdin.write(line, error => {

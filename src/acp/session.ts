@@ -15,6 +15,7 @@ import {
   PiRpcProcess,
   PiRpcSpawnError,
   SESSION_STATS_TIMEOUT_MS,
+  type PiExitInfo,
   type PiRpcEvent,
   type PiSessionStats
 } from '../pi-rpc/process.js'
@@ -170,9 +171,29 @@ function toToolCallLocations(args: unknown, cwd: string, line?: number): ToolCal
   return [{ path: resolvedPath, ...(typeof line === 'number' ? { line } : {}) }]
 }
 
+/** A session touched this recently is never evicted: it was likely just created or configured. */
+export const IDLE_EVICTION_GRACE_MS = 60_000
+
+/**
+ * Idle sessions (and their pi processes) kept alive besides the current one.
+ * `PI_ACP_MAX_IDLE_SESSIONS`, default 0: only the latest session stays warm, as upstream.
+ */
+export function getMaxIdleSessions(raw: string | undefined = process.env.PI_ACP_MAX_IDLE_SESSIONS): number {
+  if (raw === undefined || raw.trim() === '') return 0
+  const n = Number(raw)
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0
+}
+
+function onProcExit(proc: PiRpcProcess, handler: (info: PiExitInfo) => void): void {
+  // Test doubles may not implement it.
+  if (typeof proc.onExit === 'function') proc.onExit(handler)
+}
+
 export class SessionManager {
   private sessions = new Map<string, PiAcpSession>()
   private readonly store = new SessionStore()
+
+  constructor(private readonly maxIdleSessions = getMaxIdleSessions()) {}
 
   /** Dispose all sessions and their underlying pi subprocesses. */
   disposeAll(): void {
@@ -199,12 +220,32 @@ export class SessionManager {
     this.sessions.delete(sessionId)
   }
 
-  /** Close all sessions except the one with `keepSessionId`. */
-  closeAllExcept(keepSessionId: string): void {
-    for (const [id] of this.sessions) {
-      if (id === keepSessionId) continue
-      this.close(id)
+  /**
+   * Free pi processes of sessions the client left behind, least recently used first,
+   * keeping `maxIdleSessions` of them besides `keepSessionId`. A busy or recently used
+   * session is never closed, so concurrent sessions on one connection keep running.
+   * A closed session is restored from its file on its next request.
+   */
+  evictIdleSessions(keepSessionId: string, now = Date.now()): void {
+    const idle = [...this.sessions.values()]
+      .filter(s => s.sessionId !== keepSessionId && !s.isBusy())
+      .sort((a, b) => a.lastActivityAt - b.lastActivityAt)
+
+    let excess = idle.length - this.maxIdleSessions
+    for (const s of idle) {
+      if (excess <= 0) break
+      if (now - s.lastActivityAt < IDLE_EVICTION_GRACE_MS) continue
+      this.close(s.sessionId)
+      excess -= 1
     }
+  }
+
+  private register(session: PiAcpSession): void {
+    this.sessions.set(session.sessionId, session)
+    // A dead pi process is never reused: the next request on the session restores it.
+    onProcExit(session.proc, () => {
+      if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId)
+    })
   }
 
   async create(params: SessionCreateParams): Promise<PiAcpSession> {
@@ -247,7 +288,7 @@ export class SessionManager {
       autoTitle: true
     })
 
-    this.sessions.set(sessionId, session)
+    this.register(session)
     return session
   }
 
@@ -275,7 +316,7 @@ export class SessionManager {
       autoTitle: false
     })
 
-    this.sessions.set(sessionId, session)
+    this.register(session)
     return session
   }
 }
@@ -294,6 +335,8 @@ export class PiAcpSession {
   readonly proc: PiRpcProcess
   private readonly conn: AgentSideConnection
   private readonly fileCommands: FileSlashCommand[]
+  private readonly createdAt = Date.now()
+  private processExited = false
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -342,6 +385,46 @@ export class PiAcpSession {
     this.initialTitlePending = opts.autoTitle ?? false
 
     this.proc.onEvent(ev => this.handlePiEvent(ev))
+    onProcExit(this.proc, info => this.handleProcessExit(info))
+  }
+
+  /** Running or queued work, in-flight RPC included: closing the session would lose it. */
+  isBusy(): boolean {
+    if (this.pendingTurn || this.turnQueue.length > 0 || this.inAgentLoop) return true
+    return typeof this.proc.hasPendingRequests === 'function' && this.proc.hasPendingRequests()
+  }
+
+  get lastActivityAt(): number {
+    const procActivity = typeof this.proc.lastActivityAt === 'number' ? this.proc.lastActivityAt : 0
+    return Math.max(this.createdAt, procActivity)
+  }
+
+  /**
+   * Settle the turn of a pi process that is gone (crash, kill, session close): without
+   * this the ACP `session/prompt` would never be answered.
+   */
+  private handleProcessExit(info: PiExitInfo): void {
+    this.processExited = true
+    this.inAgentLoop = false
+
+    for (const t of this.turnQueue.splice(0, this.turnQueue.length)) t.resolve('cancelled')
+
+    const turn = this.pendingTurn
+    if (!turn) return
+    this.pendingTurn = null
+
+    void this.flushEmits().finally(() => {
+      if (this.cancelRequested) {
+        turn.resolve('cancelled')
+        return
+      }
+      turn.reject(
+        RequestError.internalError(
+          { exitCode: info.code, signal: info.signal },
+          `pi process exited during the turn (code=${info.code}, signal=${info.signal})`
+        )
+      )
+    })
   }
 
   setStartupInfo(text: string) {
@@ -365,6 +448,10 @@ export class PiAcpSession {
   }
 
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
+    if (this.processExited) {
+      throw RequestError.internalError({}, `pi process for session ${this.sessionId} is not running`)
+    }
+
     // pi RPC mode disables slash command expansion, so we do it here.
     const expandedMessage = expandSlashCommand(message, this.fileCommands)
 
@@ -609,6 +696,8 @@ export class PiAcpSession {
     // The prompt RPC only acknowledges acceptance; retry, compaction, or queued
     // continuations may emit multiple `agent_end` events before `agent_settled`.
     this.proc.prompt(t.message, t.images).catch(err => {
+      // A dead process settles the turn in handleProcessExit.
+      if (this.processExited || this.proc.exited === true) return
       // If the subprocess errors before we get `agent_settled`, treat as error unless cancelled.
       // Also ensure we flush any already-enqueued updates first.
       void this.flushEmits().finally(() => {

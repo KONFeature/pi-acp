@@ -134,6 +134,16 @@ You can add the environment variable in the Zed settings with:
   }
 ```
 
+- `PI_ACP_MAX_IDLE_SESSIONS=<n>` keeps up to `n` idle sessions' pi processes alive besides the current one (default `0`). See [Concurrent sessions](#concurrent-sessions).
+
+### Concurrent sessions
+
+One `pi-acp` connection can run several sessions at once, each with its own `pi --mode rpc` process (pi RPC is single-session). A new session never stops one with a turn in flight.
+
+- `session/new` and `session/load` free the pi processes of sessions left idle, least recently used first, keeping `PI_ACP_MAX_IDLE_SESSIONS` of them. A session that is running a turn, has queued prompts, is waiting on pi, or was used in the last minute is kept. A freed session is restored from its file on its next request.
+- `session/close` (advertised as `sessionCapabilities.close`) stops the session's pi process; its turn, if any, ends as `cancelled`. `session/delete` does the same before removing the file.
+- If a pi process dies during a turn, `session/prompt` fails with an internal error instead of never answering, and the next request on the session starts a new pi process.
+
 ### Slash commands
 
 `pi-acp` supports slash commands:

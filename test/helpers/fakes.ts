@@ -1,5 +1,5 @@
 import type { AgentSideConnection } from '@agentclientprotocol/sdk'
-import type { PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
+import type { PiExitInfo, PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
 
 type SessionUpdateMsg = Parameters<AgentSideConnection['sessionUpdate']>[0]
 
@@ -24,6 +24,12 @@ export class FakeAgentSideConnection {
 
 export class FakePiRpcProcess {
   private handlers: Array<(ev: PiRpcEvent) => void> = []
+  private exitHandlers: Array<(info: PiExitInfo) => void> = []
+
+  exited = false
+  disposeCount = 0
+  pendingRequests = false
+  lastActivityAt = Date.now()
 
   // spies
   readonly prompts: Array<{ message: string; attachments: unknown[] }> = []
@@ -44,6 +50,29 @@ export class FakePiRpcProcess {
 
   emit(ev: PiRpcEvent) {
     for (const h of this.handlers) h(ev)
+  }
+
+  onExit(handler: (info: PiExitInfo) => void): () => void {
+    this.exitHandlers.push(handler)
+    return () => {
+      this.exitHandlers = this.exitHandlers.filter(h => h !== handler)
+    }
+  }
+
+  /** Simulate the pi process going away (crash or kill). */
+  exit(info: PiExitInfo = { code: 1, signal: null }) {
+    if (this.exited) return
+    this.exited = true
+    for (const h of this.exitHandlers) h(info)
+  }
+
+  dispose() {
+    this.disposeCount += 1
+    this.exit({ code: null, signal: 'SIGTERM' })
+  }
+
+  hasPendingRequests(): boolean {
+    return this.pendingRequests
   }
 
   async prompt(message: string, attachments: unknown[] = []): Promise<void> {

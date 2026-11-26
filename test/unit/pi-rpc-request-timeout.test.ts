@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { PiRpcProcess, SESSION_STATS_TIMEOUT_MS } from '../../src/pi-rpc/process.js'
 
 type FakeChild = {
@@ -18,13 +18,12 @@ function makeFakeChild(): FakeChild {
   child.stderr = new PassThrough()
   child.killed = false
   child.kill = () => {}
-  child.stdin = {
-    write: (line: string, cb?: (error?: Error | null) => void) => {
-      written.push(String(line))
-      cb?.(null)
-      return true
+  child.stdin = new Writable({
+    write(chunk, _encoding, cb) {
+      written.push(String(chunk))
+      cb()
     }
-  }
+  })
   return { child, stdout, written }
 }
 

@@ -14,6 +14,9 @@ Pi RPC mode is effectively single-session, so the adapter maps:
 - `session/new` → spawn a dedicated `pi --mode rpc` process
 - `session/prompt` → send `{type:"prompt"}` to that process and stream events back as `session/update`
 - `session/cancel` → send `{type:"abort"}`
+- `session/close` → kill that process (the turn ends as `cancelled`)
+
+One connection runs many sessions (pi processes) at once. `SessionManager.evictIdleSessions` frees idle ones on `session/new`/`session/load` and never touches a busy one (`PiAcpSession.isBusy`). A pi process that exits fails its in-flight turn (`handleProcessExit`) and drops the session from the manager; the next request restores it from its file.
 
 ### ACP server wiring (modeled after opencode)
 
