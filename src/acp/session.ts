@@ -34,6 +34,14 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import {
+  COMPACTION_START_TEXT,
+  compactionFallbackEndText,
+  compactionInProgressUpdate,
+  compactionOutcomeUpdate,
+  isManualCompactionEvent,
+  parseCompactionEnd
+} from './translate/pi-compaction.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -354,6 +362,9 @@ export class PiAcpSession {
   // and clients may hide progress if we ever downgrade back to `pending`.
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
 
+  // Native compaction entry opened by `compaction_start`, closed by `compaction_end`.
+  private activeCompactionId: string | null = null
+
   // pi can emit multiple `turn_end` and `agent_end` events for a single user prompt
   // when retry, compaction, or queued continuations run. The session-level prompt
   // completes only when `agent_settled` is emitted.
@@ -580,6 +591,38 @@ export class PiAcpSession {
         // Ignore notification errors (client may have gone away). We still want
         // prompt completion.
       })
+  }
+
+  private handleCompactionStart(ev: PiRpcEvent): void {
+    if (this.clientFeatures.compaction) {
+      this.activeCompactionId = crypto.randomUUID()
+      this.emit(compactionInProgressUpdate(this.activeCompactionId))
+      return
+    }
+
+    // Manual /compact reports its own result text.
+    if (isManualCompactionEvent(ev)) return
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: COMPACTION_START_TEXT } satisfies ContentBlock
+    })
+  }
+
+  private handleCompactionEnd(ev: PiRpcEvent): void {
+    const outcome = parseCompactionEnd(ev)
+
+    if (this.clientFeatures.compaction) {
+      const compactionId = this.activeCompactionId ?? crypto.randomUUID()
+      this.activeCompactionId = null
+      this.emit(compactionOutcomeUpdate(compactionId, outcome))
+    } else if (!isManualCompactionEvent(ev)) {
+      this.emit({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: compactionFallbackEndText(outcome) } satisfies ContentBlock
+      })
+    }
+
+    if (outcome.status === 'completed') void this.publishContextUsage()
   }
 
   private async flushEmits(): Promise<void> {
@@ -1019,25 +1062,15 @@ export class PiAcpSession {
         break
       }
 
+      case 'compaction_start':
       case 'auto_compaction_start': {
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: 'Context nearing limit, running automatic compaction...'
-          } satisfies ContentBlock
-        })
+        this.handleCompactionStart(ev)
         break
       }
 
+      case 'compaction_end':
       case 'auto_compaction_end': {
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: 'Automatic compaction finished; context was summarized to continue the session.'
-          } satisfies ContentBlock
-        })
+        this.handleCompactionEnd(ev)
         break
       }
 
