@@ -8,7 +8,7 @@ import type {
   ToolKind
 } from '@agentclientprotocol/sdk'
 import { RequestError } from '@agentclientprotocol/sdk'
-import type { AcpClient } from './client.js'
+import { NO_CLIENT_FEATURES, type AcpClient, type ClientFeatures } from './client.js'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
@@ -39,6 +39,7 @@ type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
   conn: AcpClient
+  clientFeatures?: ClientFeatures
   fileCommands?: import('./slash-commands.js').FileSlashCommand[]
   piCommand?: string
 }
@@ -284,6 +285,7 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc,
       conn: params.conn,
+      clientFeatures: params.clientFeatures,
       fileCommands: params.fileCommands ?? [],
       autoTitle: true
     })
@@ -312,6 +314,7 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc: params.proc,
       conn: params.conn,
+      clientFeatures: params.clientFeatures,
       fileCommands: params.fileCommands ?? [],
       autoTitle: false
     })
@@ -334,6 +337,7 @@ export class PiAcpSession {
 
   readonly proc: PiRpcProcess
   private readonly conn: AcpClient
+  readonly clientFeatures: ClientFeatures
   private readonly fileCommands: FileSlashCommand[]
   private readonly createdAt = Date.now()
   private processExited = false
@@ -373,6 +377,7 @@ export class PiAcpSession {
     mcpServers: McpServer[]
     proc: PiRpcProcess
     conn: AcpClient
+    clientFeatures?: ClientFeatures
     fileCommands?: FileSlashCommand[]
     autoTitle?: boolean
   }) {
@@ -381,6 +386,7 @@ export class PiAcpSession {
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
+    this.clientFeatures = opts.clientFeatures ?? NO_CLIENT_FEATURES
     this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
 
