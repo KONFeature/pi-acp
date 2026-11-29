@@ -65,7 +65,7 @@ test('PiAcpAgent: newSession publishes context usage only after the response is 
   proc.getState = async () => ({ thinkingLevel: 'medium' })
   const session = makeSession(proc, conn)
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
@@ -90,7 +90,7 @@ test('PiAcpAgent: newSession tolerates a failing get_session_stats', async () =>
   proc.getState = async () => ({ thinkingLevel: 'medium' })
   const session = makeSession(proc, conn)
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
@@ -125,7 +125,7 @@ test('PiAcpAgent: switching the model config option refreshes context usage', as
   proc.sessionStats = { contextUsage: { tokens: 500, contextWindow: 100_000 } }
 
   const session = makeSession(proc, conn)
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   await agent.setSessionConfigOption({ sessionId: 's1', configId: 'model', value: 'test/beta' } as any)
@@ -161,7 +161,7 @@ test('PiAcpAgent: unstable_setSessionModel refreshes context usage', async () =>
   proc.sessionStats = { contextUsage: { tokens: 700, contextWindow: 100_000 } }
 
   const session = makeSession(proc, conn)
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   await agent.unstable_setSessionModel({ sessionId: 's1', modelId: 'test/beta' })
@@ -191,7 +191,7 @@ test('PiAcpAgent: switching the thinking level does not publish context usage', 
   proc.sessionStats = { contextUsage: { tokens: 500, contextWindow: 100_000 } }
 
   const session = makeSession(proc, conn)
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   await agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'high' } as any)

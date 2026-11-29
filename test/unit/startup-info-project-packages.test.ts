@@ -58,7 +58,7 @@ test('PiAcpAgent: startup info includes project-level packages from .pi/settings
       sendStartupInfoIfPending() {}
     }
 
-    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    const agent = new PiAcpAgent(asAgentConn(conn))
     ;(agent as any).sessions = new FakeSessions(session) as any
 
     const res = await agent.newSession({ cwd: projectDir, mcpServers: [] } as any)

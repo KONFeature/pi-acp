@@ -18,12 +18,14 @@ Pi RPC mode is effectively single-session, so the adapter maps:
 
 One connection runs many sessions (pi processes) at once. `SessionManager.evictIdleSessions` frees idle ones on `session/new`/`session/load` and never touches a busy one (`PiAcpSession.isBusy`). A pi process that exits fails its in-flight turn (`handleProcessExit`) and drops the session from the manager; the next request restores it from its file.
 
-### ACP server wiring (modeled after opencode)
+### ACP server wiring
 
-Use `@agentclientprotocol/sdk`:
+Use `@agentclientprotocol/sdk` (2.x app API, stable ACP v1 entrypoint):
 
 - `ndJsonStream(input, output)` to speak ACP over stdio
-- `new AgentSideConnection((conn) => new PiAcpAgent(conn, config), stream)`
+- `createPiAcpApp(piAgent)` (`src/acp/app.ts`) registers each served method on `agent()`; a new ACP method needs a handler there
+- `PiAcpAgent`/`PiAcpSession` talk to the client through `AcpClient` (`src/acp/client.ts`); `AcpClientBridge` is bound to the connection in `onConnect`
+- Unstable ACP features need the `@agentclientprotocol/sdk/unstable` entrypoint, used consistently across imports
 
 ## Implementation constraints / decisions
 

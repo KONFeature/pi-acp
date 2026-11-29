@@ -55,7 +55,7 @@ test('PiAcpAgent: newSession returns configOptions for model and thinking select
       sendStartupInfoIfPending() {}
     }
 
-    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    const agent = new PiAcpAgent(asAgentConn(conn))
     ;(agent as any).sessions = new FakeSessions(session) as any
 
     const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
@@ -134,7 +134,7 @@ test('PiAcpAgent: setSessionConfigOption maps model changes to pi and emits conf
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   const result = await agent.setSessionConfigOption({
@@ -187,7 +187,7 @@ test('PiAcpAgent: setSessionConfigOption maps thought level changes to pi and em
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   const result = await agent.setSessionConfigOption({
