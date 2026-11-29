@@ -24,6 +24,7 @@ import {
   type DeleteSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
+import { updateAvailableNotice } from './translate/notice.js'
 import { NO_CLIENT_FEATURES, clientFeaturesFrom, type AcpClient, type ClientFeatures } from './client.js'
 import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
@@ -418,7 +419,9 @@ export class PiAcpAgent {
     const checkForUpdates = isUpdateCheckEnabled()
     // Each probe blocks session/new, so skip `pi --version` when nothing will show it.
     const piVersion = !quietStartup || checkForUpdates ? getInstalledPiVersion() : null
-    const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
+    const updateText = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
+    const updateAsNotice = this.clientFeatures.notices && updateText ? updateAvailableNotice(updateText) : null
+    const updateNotice = updateAsNotice ? null : updateText
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
@@ -447,6 +450,8 @@ export class PiAcpAgent {
       }
     }
 
+    // Held until the session is announced, after the startup info.
+    if (updateAsNotice) session.notify(updateAsNotice)
     // Send the startup info and held output once session/new has returned.
     setTimeout(() => session.announce(), 0)
 
