@@ -1,10 +1,29 @@
 import {
   methods,
   type AgentContext,
+  type ClientCapabilities,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification
 } from '@agentclientprotocol/sdk'
+
+/** Optional client features pi-acp adapts its session updates to. */
+export type ClientFeatures = {
+  /** `compaction_update` / `compaction_summary_chunk` (`clientCapabilities.session.compaction`). */
+  compaction: boolean
+  /** `notice` (`clientCapabilities.session.notices`). */
+  notices: boolean
+}
+
+export const NO_CLIENT_FEATURES: ClientFeatures = { compaction: false, notices: false }
+
+export function clientFeaturesFrom(capabilities: ClientCapabilities | null | undefined): ClientFeatures {
+  const session = capabilities?.session
+  return {
+    compaction: session?.compaction != null,
+    notices: session?.notices != null
+  }
+}
 
 /** Outbound calls pi-acp makes to the ACP client. */
 export interface AcpClient {

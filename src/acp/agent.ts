@@ -24,7 +24,7 @@ import {
   type DeleteSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
-import type { AcpClient } from './client.js'
+import { NO_CLIENT_FEATURES, clientFeaturesFrom, type AcpClient, type ClientFeatures } from './client.js'
 import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
@@ -158,6 +158,8 @@ export class PiAcpAgent {
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
 
+  private clientFeatures: ClientFeatures = NO_CLIENT_FEATURES
+
   constructor(conn: AcpClient) {
     this.conn = conn
   }
@@ -260,6 +262,7 @@ export class PiAcpAgent {
         cwd,
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
+        clientFeatures: this.clientFeatures,
         proc
       })
       if (opts?.announce !== false) session.announce()
@@ -285,6 +288,7 @@ export class PiAcpAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    this.clientFeatures = clientFeaturesFrom(params.clientCapabilities)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -333,6 +337,7 @@ export class PiAcpAgent {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       conn: this.conn,
+      clientFeatures: this.clientFeatures,
       piCommand: process.env.PI_ACP_PI_COMMAND
     })
 
