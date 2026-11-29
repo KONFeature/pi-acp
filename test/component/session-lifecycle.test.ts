@@ -208,6 +208,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     const message = JSON.parse(line)
     if (typeof message.id === 'number') pending.get(message.id)?.(message)
   })
+  const initialized = new Promise<Record<string, unknown>>(resolve => pending.set(0, resolve))
+  adapter.stdin.write(
+    JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1 } }) + '\n'
+  )
+  assert.equal((await initialized).error, undefined)
   for (const id of [1, 2]) {
     const response = new Promise<Record<string, unknown>>(resolve => pending.set(id, resolve))
     adapter.stdin.write(

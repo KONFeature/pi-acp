@@ -1,5 +1,4 @@
 import type {
-  AgentSideConnection,
   ContentBlock,
   McpServer,
   PermissionOption,
@@ -9,6 +8,7 @@ import type {
   ToolKind
 } from '@agentclientprotocol/sdk'
 import { RequestError } from '@agentclientprotocol/sdk'
+import type { AcpClient } from './client.js'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
@@ -37,7 +37,7 @@ import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi
 type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
-  conn: AgentSideConnection
+  conn: AcpClient
   piCommand?: string
 }
 
@@ -62,7 +62,7 @@ type QueuedTurn = {
   reject: (err: unknown) => void
 }
 
-type PermissionResponse = Awaited<ReturnType<AgentSideConnection['requestPermission']>>
+type PermissionResponse = Awaited<ReturnType<AcpClient['requestPermission']>>
 
 const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
   { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
@@ -344,7 +344,7 @@ export class PiAcpSession {
   private titleUpdateQueue: Promise<void> = Promise.resolve()
 
   readonly proc: PiRpcProcess
-  private readonly conn: AgentSideConnection
+  private readonly conn: AcpClient
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -424,7 +424,7 @@ export class PiAcpSession {
     cwd: string
     mcpServers: McpServer[]
     proc: PiRpcProcess
-    conn: AgentSideConnection
+    conn: AcpClient
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean

@@ -42,7 +42,7 @@ async function advertisedModels(models: any[], current: { provider: string; id: 
       setStartupInfo() {},
       sendStartupInfoIfPending() {}
     }
-    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    const agent = new PiAcpAgent(asAgentConn(conn))
     ;(agent as any).sessions = new FakeSessions(session) as any
     const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
     const option = result.configOptions?.find(o => o.id === 'model') as any

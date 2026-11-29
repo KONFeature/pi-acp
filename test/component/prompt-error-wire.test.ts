@@ -1,7 +1,9 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { AgentSideConnection, ClientSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
+import { client, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import { createPiAcpApp } from '../../src/acp/app.js'
+import { AcpClientBridge } from '../../src/acp/client.js'
 import { PiAcpSession, SessionManager } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess } from '../helpers/fakes.js'
@@ -19,24 +21,34 @@ function setup(t: TestContext, proc = new FakePiRpcProcess()) {
     }
   })
   const observer = new FakeAgentSideConnection()
-  const client = new ClientSideConnection(() => observer, ndJsonStream(clientToAgent.writable, agentToClient.readable))
-  new AgentSideConnection(
-    conn => {
-      const session = new PiAcpSession({
-        sessionId: 'errors',
-        cwd: process.cwd(),
-        mcpServers: [],
-        proc: proc as unknown as PiRpcProcess,
-        conn
-      })
-      t.after(() => session.dispose())
-      t.mock.method(SessionManager.prototype, 'maybeGet', () => session)
-      return new PiAcpAgent(conn)
-    },
-    ndJsonStream(agentToClient.writable, clientToAgent.readable)
-  )
+  const bridge = new AcpClientBridge()
+  const session = new PiAcpSession({
+    sessionId: 'errors',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as unknown as PiRpcProcess,
+    conn: bridge
+  })
+  t.after(() => session.dispose())
+  t.mock.method(SessionManager.prototype, 'maybeGet', () => session)
+  createPiAcpApp(new PiAcpAgent(bridge))
+    .onConnect(connection => bridge.bind(connection.client))
+    .connect(ndJsonStream(agentToClient.writable, clientToAgent.readable))
+  const connection = client()
+    .onNotification(methods.client.session.update, ({ params }) => observer.sessionUpdate(params))
+    .connect(ndJsonStream(clientToAgent.writable, agentToClient.readable))
+  const initialized = connection.agent.request(methods.agent.initialize, {
+    protocolVersion: PROTOCOL_VERSION,
+    clientCapabilities: {}
+  })
 
-  const prompt = (text: string) => client.prompt({ sessionId: 'errors', prompt: [{ type: 'text', text }] })
+  const prompt = async (text: string) => {
+    await initialized
+    return connection.agent.request(methods.agent.session.prompt, {
+      sessionId: 'errors',
+      prompt: [{ type: 'text', text }]
+    })
+  }
   const texts = () =>
     observer.updates.flatMap(({ update }) =>
       update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' ? [update.content.text] : []

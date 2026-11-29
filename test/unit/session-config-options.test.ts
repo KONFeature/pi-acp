@@ -55,7 +55,7 @@ test('PiAcpAgent: newSession returns configOptions for model and thinking select
       sendStartupInfoIfPending() {}
     }
 
-    const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+    const agent = new PiAcpAgent(asAgentConn(conn))
     ;(agent as any).sessions = new FakeSessions(session) as any
 
     const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
@@ -134,7 +134,7 @@ test('PiAcpAgent: setSessionConfigOption maps model changes to pi and emits conf
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   const result = await agent.setSessionConfigOption({
@@ -194,7 +194,7 @@ test('PiAcpAgent: setSessionConfigOption resolves model ids whose provider or id
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   // Exactly the values newSession advertised for these models.
@@ -248,7 +248,7 @@ test('PiAcpAgent: setSessionConfigOption accepts a bare model id and rejects an 
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   await agent.setSessionConfigOption({ sessionId: 's1', configId: 'model', value: 'beta' } as any)
@@ -291,7 +291,7 @@ test('PiAcpAgent: setSessionConfigOption never resolves a provider/model value t
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
   const select = (value: string) => agent.setSessionConfigOption({ sessionId: 's1', configId: 'model', value } as any)
 
@@ -337,7 +337,7 @@ test('PiAcpAgent: setSessionConfigOption maps thought level changes to pi and em
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   const result = await agent.setSessionConfigOption({
@@ -400,7 +400,7 @@ test('PiAcpAgent: setSessionConfigOption rejects an empty model id and surfaces 
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
   const select = (value: string) => agent.setSessionConfigOption({ sessionId: 's1', configId: 'model', value } as any)
 
@@ -438,7 +438,7 @@ test('PiAcpAgent: setSessionConfigOption switches to the current model when the 
     }
   }
 
-  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = new FakeSessions(session) as any
 
   await agent.setSessionConfigOption({
