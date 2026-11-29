@@ -24,6 +24,7 @@ import {
   type CloseSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
+import { updateAvailableNotice } from './translate/notice.js'
 import { NO_CLIENT_FEATURES, clientFeaturesFrom, type AcpClient, type ClientFeatures } from './client.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
@@ -367,7 +368,9 @@ export class PiAcpAgent {
     const { configOptions, models, modes } = configuration
 
     const quietStartup = getQuietStartup(params.cwd)
-    const updateNotice = buildUpdateNotice()
+    const updateText = buildUpdateNotice()
+    const updateAsNotice = this.clientFeatures.notices && updateText ? updateAvailableNotice(updateText) : null
+    const updateNotice = updateAsNotice ? null : updateText
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
@@ -404,6 +407,7 @@ export class PiAcpAgent {
     // Try to send it immediately after session/new returns; if the client ignores it,
     // it will still be emitted as the first chunk of the first prompt.
     if (preludeText) setTimeout(() => session.sendStartupInfoIfPending(), 0)
+    if (updateAsNotice) setTimeout(() => session.notify(updateAsNotice), 0)
 
     // Advertise slash commands (ACP: available_commands_update)
     // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.

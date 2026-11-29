@@ -1,6 +1,7 @@
 import type {
   ContentBlock,
   McpServer,
+  Notice,
   PermissionOption,
   SessionUpdate,
   ToolCallContent,
@@ -33,6 +34,15 @@ import {
   bashTerminalOutputMeta,
   isBashTool
 } from './translate/bash.js'
+import {
+  DEFAULT_NOTIFY_TITLE,
+  autoRetryEndFallback,
+  autoRetryEndNotice,
+  autoRetryStartNotice,
+  extensionNotifyNotice,
+  formatAutoRetryMessage,
+  unsupportedUiRequestNotice
+} from './translate/notice.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   COMPACTION_START_TEXT,
@@ -479,15 +489,8 @@ export class PiAcpSession {
       if (this.pendingTurn) {
         this.turnQueue.push(queued)
 
-        // Best-effort: notify client that a prompt was queued.
-        // This doesn't work in Zed yet, needs to be revisited
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: `Queued message (position ${this.turnQueue.length}).`
-          }
-        })
+        const queuedText = `Queued message (position ${this.turnQueue.length}).`
+        this.notify({ severity: 'info', title: queuedText }, { text: queuedText })
 
         // Also publish queue depth via session info metadata.
         // This also not visible in the client
@@ -514,10 +517,7 @@ export class PiAcpSession {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
       for (const t of queued) t.resolve('cancelled')
 
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Cleared queued prompts.' }
-      })
+      this.notify({ severity: 'info', title: 'Cleared queued prompts.' }, { text: 'Cleared queued prompts.' })
       this.emit({
         sessionUpdate: 'session_info_update',
         _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) } }
@@ -576,6 +576,20 @@ export class PiAcpSession {
     } catch {
       // Auto-titling is best-effort and must not fail the completed prompt.
     }
+  }
+
+  /** Sends `notice` to clients that support notices, else `fallback` (if any) as an agent message. */
+  notify(notice: Notice, fallback?: { text: string; _meta?: Record<string, unknown> }): void {
+    if (this.clientFeatures.notices) {
+      this.emit({ sessionUpdate: 'notice', ...notice })
+      return
+    }
+    if (!fallback) return
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: fallback.text } satisfies ContentBlock,
+      ...(fallback._meta ? { _meta: fallback._meta } : {})
+    })
   }
 
   private emit(update: SessionUpdate): void {
@@ -1047,18 +1061,12 @@ export class PiAcpSession {
       }
 
       case 'auto_retry_start': {
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: formatAutoRetryMessage(ev) } satisfies ContentBlock
-        })
+        this.notify(autoRetryStartNotice(ev), { text: formatAutoRetryMessage(ev) })
         break
       }
 
       case 'auto_retry_end': {
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'Retry finished, resuming.' } satisfies ContentBlock
-        })
+        this.notify(autoRetryEndNotice(ev), { text: autoRetryEndFallback(ev) })
         break
       }
 
@@ -1120,21 +1128,16 @@ export class PiAcpSession {
     }
 
     if (method === 'input' || method === 'editor') {
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: {
-          type: 'text',
-          text: `Pi ${method} UI request is not supported in ACP yet; cancelling it.`
-        } satisfies ContentBlock
+      this.notify(unsupportedUiRequestNotice(method), {
+        text: `Pi ${method} UI request is not supported in ACP yet; cancelling it.`
       })
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
       return
     }
 
     if (method === 'notify') {
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: stringProp(ev, 'message') ?? 'Pi notification' } satisfies ContentBlock,
+      this.notify(extensionNotifyNotice(ev), {
+        text: stringProp(ev, 'message') ?? DEFAULT_NOTIFY_TITLE,
         _meta: { piAcp: { notify: { level: stringProp(ev, 'notifyType') ?? 'info' } } }
       })
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
@@ -1236,21 +1239,6 @@ function optionIndex(optionId: string): number | null {
 
   const index = Number(rawIndex)
   return Number.isSafeInteger(index) && index >= 0 && String(index) === rawIndex ? index : null
-}
-
-function formatAutoRetryMessage(ev: PiRpcEvent): string {
-  const attempt = Number((ev as any).attempt)
-  const maxAttempts = Number((ev as any).maxAttempts)
-  const delayMs = Number((ev as any).delayMs)
-
-  if (!Number.isFinite(attempt) || !Number.isFinite(maxAttempts) || !Number.isFinite(delayMs)) {
-    return 'Retrying...'
-  }
-
-  let delaySeconds = Math.round(delayMs / 1000)
-  if (delayMs > 0 && delaySeconds === 0) delaySeconds = 1
-
-  return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...`
 }
 
 function toToolKind(toolName: string): ToolKind {

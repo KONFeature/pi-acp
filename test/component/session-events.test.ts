@@ -393,6 +393,29 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
   })
 })
 
+test('PiAcpSession: reports a failed auto_retry_end without claiming to resume', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  proc.emit({ type: 'auto_retry_end', success: false, attempt: 3, finalError: 'overloaded' })
+
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(conn.updates[0]!.update, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Retry failed: overloaded' }
+  })
+})
+
 test('PiAcpSession: emits agent_message_chunk for auto_compaction_start', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
