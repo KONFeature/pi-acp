@@ -34,6 +34,7 @@ import {
   normalizePiAssistantText,
   normalizePiMessageText
 } from './translate/pi-messages.js'
+import { compactionReplayUpdate, manualCompactionText } from './translate/pi-compaction.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -564,24 +565,16 @@ export class PiAcpAgent {
         const customInstructions = args.join(' ').trim() || undefined
         const res = await session.proc.compact(customInstructions)
 
-        const r: any = res && typeof res === 'object' ? (res as any) : null
-        const tokensBefore = typeof r?.tokensBefore === 'number' ? r.tokensBefore : null
-        const summary = typeof r?.summary === 'string' ? r.summary : null
-
-        const headerLines = [
-          `Compaction completed.${customInstructions ? ' (custom instructions applied)' : ''}`,
-          tokensBefore !== null ? `Tokens before: ${tokensBefore}` : null
-        ].filter(Boolean)
-
-        const text = headerLines.join('\n') + (summary ? `\n\n${summary}` : '')
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'agent_message_chunk',
-            content: { type: 'text', text }
-          }
-        })
+        // Capable clients get the compaction entry from pi's manual compaction_start/compaction_end events.
+        if (!session.clientFeatures?.compaction) {
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: manualCompactionText(res, customInstructions) }
+            }
+          })
+        }
 
         return { stopReason: 'end_turn' }
       }
@@ -1077,7 +1070,7 @@ export class PiAcpAgent {
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
       const toolInputs = new Map<string, unknown>()
 
-      for (const m of messages) {
+      for (const [index, m] of messages.entries()) {
         const role = String(m?.role ?? '')
 
         if (role === 'user') {
@@ -1098,6 +1091,13 @@ export class PiAcpAgent {
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
             update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
+          })
+        }
+
+        if (role === 'compactionSummary' && session.clientFeatures?.compaction) {
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: compactionReplayUpdate(m, index)
           })
         }
 

@@ -33,6 +33,14 @@ import {
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
+import {
+  COMPACTION_END_TEXT,
+  COMPACTION_START_TEXT,
+  compactionInProgressUpdate,
+  compactionOutcomeUpdate,
+  isManualCompactionEvent,
+  parseCompactionEnd
+} from './translate/pi-compaction.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -378,6 +386,9 @@ export class PiAcpSession {
   // `pending` and executing ones `in_progress`, except while a dialog holds them (see
   // withToolCallsHeldForDialog).
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
+
+  // Native compaction entry opened by `compaction_start`, closed by `compaction_end`.
+  private activeCompactionId: string | null = null
 
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
@@ -739,6 +750,49 @@ export class PiAcpSession {
     // text before queueing the event, then start a fresh delta batch afterward.
     this.flushDeltaBuffer()
     this.emitImmediate(update, customMessage)
+  }
+
+  private handleCompactionStart(ev: PiRpcEvent): void {
+    if (this.clientFeatures.compaction) {
+      this.activeCompactionId = crypto.randomUUID()
+      this.emit(compactionInProgressUpdate(this.activeCompactionId))
+      return
+    }
+
+    // Manual /compact reports its own result text.
+    if (isManualCompactionEvent(ev)) return
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: COMPACTION_START_TEXT } satisfies ContentBlock
+    })
+  }
+
+  private handleCompactionEnd(ev: PiRpcEvent): void {
+    const outcome = parseCompactionEnd(ev)
+
+    if (this.clientFeatures.compaction) {
+      const compactionId = this.activeCompactionId ?? crypto.randomUUID()
+      this.activeCompactionId = null
+      this.emit(compactionOutcomeUpdate(compactionId, outcome))
+    }
+
+    // Manual /compact reports its own result, or fails the command.
+    if (isManualCompactionEvent(ev)) return
+    // An automatic compaction that did not finish fails the turn.
+    if (outcome.status !== 'completed') {
+      if (this.pendingTurn) {
+        this.pendingTurn.error = toPromptError(
+          outcome.status === 'cancelled' ? 'Compaction was cancelled.' : outcome.error
+        )
+      }
+      return
+    }
+    if (!this.clientFeatures.compaction && ev.result) {
+      this.emit({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: COMPACTION_END_TEXT } satisfies ContentBlock
+      })
+    }
   }
 
   private async flushEmits(): Promise<void> {
@@ -1355,37 +1409,14 @@ export class PiAcpSession {
 
       case 'compaction_start':
       case 'auto_compaction_start': {
-        if (ev.reason === 'manual') break
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: 'Context nearing limit, running automatic compaction...'
-          } satisfies ContentBlock
-        })
+        this.handleCompactionStart(ev)
         break
       }
 
       case 'compaction_end':
       case 'auto_compaction_end': {
         this.usageVersion++
-        if (ev.reason === 'manual') break
-        if (ev.aborted === true) {
-          if (this.pendingTurn) this.pendingTurn.error = toPromptError('Compaction was cancelled.')
-          break
-        }
-        if (typeof ev.errorMessage === 'string' || ev.result === null) {
-          if (this.pendingTurn) this.pendingTurn.error = toPromptError(ev.errorMessage)
-          break
-        }
-        if (!ev.result) break
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: 'Automatic compaction finished; context was summarized to continue the session.'
-          } satisfies ContentBlock
-        })
+        this.handleCompactionEnd(ev)
         break
       }
 
