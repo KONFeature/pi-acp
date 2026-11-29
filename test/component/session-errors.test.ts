@@ -314,7 +314,7 @@ for (const failure of ['provider', 'rpc']) {
     let rejectRpc!: (reason: Error) => void
     class FailingProcess extends FakePiRpcProcess {
       override prompt() {
-        return new Promise<void>((_, reject) => {
+        return new Promise<undefined>((_, reject) => {
           rejectRpc = reject
         })
       }

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpSession } from '../../src/acp/session.js'
+import { NO_CLIENT_FEATURES } from '../../src/acp/client.js'
 import {
   autoRetryStartNotice,
   autoRetrySucceededNotice,
@@ -18,7 +19,7 @@ function setup(notices: boolean) {
     mcpServers: [],
     proc: proc as any,
     conn: asAgentConn(conn),
-    clientFeatures: { compaction: false, notices }
+    clientFeatures: { ...NO_CLIENT_FEATURES, notices }
   })
   const updates = () => conn.updates.map(u => u.update)
   const settle = () => new Promise(r => setTimeout(r, 0))

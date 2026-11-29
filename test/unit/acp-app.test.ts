@@ -21,6 +21,7 @@ function stubAgent(calls: Array<{ method: string; params: unknown }>): PiAcpAgen
     authenticate: record('authenticate'),
     newSession: record('newSession', { sessionId: 's1' }),
     loadSession: record('loadSession'),
+    resumeSession: record('resumeSession'),
     listSessions: record('listSessions', { sessions: [] }),
     closeSession: record('closeSession'),
     deleteSession: record('deleteSession'),
@@ -61,6 +62,7 @@ test('createPiAcpApp: routes every served ACP method to PiAcpAgent', async () =>
       cwd: '/tmp/project',
       mcpServers: []
     })
+    await ctx.request(methods.agent.session.resume, { sessionId: 's1', cwd: '/tmp/project' })
     await ctx.request(methods.agent.session.list, {})
     const prompt = await ctx.request(methods.agent.session.prompt, {
       sessionId: 's1',
@@ -81,6 +83,12 @@ test('createPiAcpApp: routes every served ACP method to PiAcpAgent', async () =>
       prompt: [{ type: 'text', text: 'also' }]
     })
     assert.equal(steered.outcome, 'injected')
+    await ctx.request(methods.agent.session.setConfigOption, {
+      sessionId: 's1',
+      configId: 'auto_retry',
+      type: 'boolean',
+      value: false
+    })
     await ctx.notify(methods.agent.session.cancel, { sessionId: 's1' })
     await ctx.request(methods.agent.session.close, { sessionId: 's1' })
     await ctx.request(methods.agent.session.delete, { sessionId: 's1' })
@@ -93,16 +101,20 @@ test('createPiAcpApp: routes every served ACP method to PiAcpAgent', async () =>
       'authenticate',
       'newSession',
       'loadSession',
+      'resumeSession',
       'listSessions',
       'prompt',
       'setSessionMode',
       'setSessionConfigOption',
       '_session/steering',
+      'setSessionConfigOption',
       'cancel',
       'closeSession',
       'deleteSession'
     ]
   )
+  // The boolean variant survives SDK parameter validation.
+  assert.deepEqual(calls.at(-4)?.params, { sessionId: 's1', configId: 'auto_retry', type: 'boolean', value: false })
 })
 
 test('AcpClientBridge: forwards session updates and permission requests to the connected client', async () => {
@@ -116,6 +128,7 @@ test('AcpClientBridge: forwards session updates and permission requests to the c
       permissionRequests.push(params)
       return { outcome: { outcome: 'selected', optionId: 'yes' } }
     })
+    .onRequest(methods.client.elicitation.create, () => ({ action: 'accept', content: { answer: 'Blue' } }))
 
   const bridge = new AcpClientBridge()
   await assert.rejects(
@@ -147,6 +160,13 @@ test('AcpClientBridge: forwards session updates and permission requests to the c
   })
 
   assert.deepEqual(response.outcome, { outcome: 'selected', optionId: 'yes' })
+  const answer = await bridge.createElicitation({
+    mode: 'form',
+    sessionId: 's1',
+    message: 'Color?',
+    requestedSchema: { type: 'object', properties: { answer: { type: 'string' } } }
+  })
+  assert.deepEqual(answer, { action: 'accept', content: { answer: 'Blue' } })
   assert.equal(permissionRequests.length, 1)
   assert.equal(updates.length, 1)
   assert.deepEqual(updates[0]?.update, {

@@ -1,17 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clientFeaturesFrom } from '../../src/acp/client.js'
+import { NO_CLIENT_FEATURES, clientFeaturesFrom } from '../../src/acp/client.js'
 
-test('clientFeaturesFrom: reads session.compaction and session.notices', () => {
-  assert.deepEqual(clientFeaturesFrom(undefined), { compaction: false, notices: false })
-  assert.deepEqual(clientFeaturesFrom({}), { compaction: false, notices: false })
-  assert.deepEqual(clientFeaturesFrom({ session: { compaction: null, notices: null } }), {
-    compaction: false,
-    notices: false
-  })
-  assert.deepEqual(clientFeaturesFrom({ session: { compaction: {} } }), { compaction: true, notices: false })
-  assert.deepEqual(clientFeaturesFrom({ session: { compaction: {}, notices: {} } }), {
-    compaction: true,
-    notices: true
-  })
+test('clientFeaturesFrom: nothing advertised means no optional features', () => {
+  assert.deepEqual(clientFeaturesFrom(undefined), NO_CLIENT_FEATURES)
+  assert.deepEqual(clientFeaturesFrom({}), NO_CLIENT_FEATURES)
+  assert.deepEqual(
+    clientFeaturesFrom({
+      session: { compaction: null, notices: null, configOptions: { boolean: null } },
+      elicitation: { form: null, url: {} },
+      plan: null
+    }),
+    NO_CLIENT_FEATURES
+  )
+})
+
+test('clientFeaturesFrom: reads every advertised feature', () => {
+  assert.deepEqual(clientFeaturesFrom({ session: { compaction: {} } }), { ...NO_CLIENT_FEATURES, compaction: true })
+  assert.deepEqual(
+    clientFeaturesFrom({
+      session: { compaction: {}, notices: {}, configOptions: { boolean: {} } },
+      elicitation: { form: {} },
+      plan: {}
+    }),
+    { compaction: true, notices: true, elicitation: true, plan: true, booleanConfigOptions: true }
+  )
 })
