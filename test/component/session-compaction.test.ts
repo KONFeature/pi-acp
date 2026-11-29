@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiAcpSession } from '../../src/acp/session.js'
+import { NO_CLIENT_FEATURES } from '../../src/acp/client.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
@@ -17,7 +18,7 @@ function makeSession(compaction: boolean) {
     mcpServers: [],
     proc: proc as any,
     conn: asAgentConn(conn),
-    clientFeatures: compaction ? { compaction: true, notices: false } : undefined,
+    clientFeatures: compaction ? { ...NO_CLIENT_FEATURES, compaction: true } : undefined,
     fileCommands: []
   })
   return { conn, proc, session }
@@ -222,7 +223,7 @@ async function runCompactCommand(compaction: boolean) {
     mcpServers: [],
     proc,
     conn: asAgentConn(conn),
-    clientFeatures: compaction ? { compaction: true, notices: false } : undefined,
+    clientFeatures: compaction ? { ...NO_CLIENT_FEATURES, compaction: true } : undefined,
     fileCommands: []
   })
   const agent = new PiAcpAgent(asAgentConn(conn))

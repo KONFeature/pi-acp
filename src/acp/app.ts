@@ -8,6 +8,7 @@ export function createPiAcpApp(piAgent: PiAcpAgent): AgentApp {
     .onRequest(methods.agent.authenticate, ({ params }) => piAgent.authenticate(params))
     .onRequest(methods.agent.session.new, ({ params }) => piAgent.newSession(params))
     .onRequest(methods.agent.session.load, ({ params }) => piAgent.loadSession(params))
+    .onRequest(methods.agent.session.resume, ({ params }) => piAgent.resumeSession(params))
     .onRequest(methods.agent.session.list, ({ params }) => piAgent.listSessions(params))
     .onRequest(methods.agent.session.close, ({ params }) => piAgent.closeSession(params))
     .onRequest(methods.agent.session.delete, ({ params }) => piAgent.deleteSession(params))

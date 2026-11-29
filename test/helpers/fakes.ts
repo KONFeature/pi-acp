@@ -1,6 +1,6 @@
-import type { SessionNotification } from '@agentclientprotocol/sdk'
+import type { CreateElicitationRequest, CreateElicitationResponse, SessionNotification } from '@agentclientprotocol/sdk'
 import type { AcpClient } from '../../src/acp/client.js'
-import type { PiExitInfo, PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
+import type { PiExitInfo, PiPromptDisposition, PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
 
 type SessionUpdateMsg = SessionNotification
 
@@ -20,6 +20,16 @@ export class FakeAgentSideConnection {
   ): Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }> {
     this.permissionRequests.push(params)
     return this.nextPermissionResponse
+  }
+
+  readonly elicitationRequests: CreateElicitationRequest[] = []
+  /** Answers elicitations; the default declines. Receives the abort signal pi-acp passes. */
+  elicitationHandler: (params: CreateElicitationRequest, signal?: AbortSignal) => Promise<CreateElicitationResponse> =
+    async () => ({ action: 'decline' })
+
+  async createElicitation(params: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse> {
+    this.elicitationRequests.push(params)
+    return await this.elicitationHandler(params, signal)
   }
 }
 
@@ -76,8 +86,12 @@ export class FakePiRpcProcess {
     return this.pendingRequests
   }
 
-  async prompt(message: string, attachments: unknown[] = []): Promise<void> {
+  /** What `prompt()` reports back, like pi's `data.disposition`. */
+  promptDisposition: PiPromptDisposition | undefined = undefined
+
+  async prompt(message: string, attachments: unknown[] = []): Promise<PiPromptDisposition | undefined> {
     this.prompts.push({ message, attachments })
+    return this.promptDisposition
   }
 
   async abort(): Promise<void> {
@@ -88,8 +102,21 @@ export class FakePiRpcProcess {
     this.extensionUiResponses.push(response)
   }
 
+  state: Record<string, unknown> = {}
+
   async getState(): Promise<any> {
-    return {}
+    return this.state
+  }
+
+  readonly autoCompactionCalls: boolean[] = []
+  readonly autoRetryCalls: boolean[] = []
+
+  async setAutoCompaction(enabled: boolean): Promise<void> {
+    this.autoCompactionCalls.push(enabled)
+  }
+
+  async setAutoRetry(enabled: boolean): Promise<void> {
+    this.autoRetryCalls.push(enabled)
   }
 
   async getAvailableModels(): Promise<any> {

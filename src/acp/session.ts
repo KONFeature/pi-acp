@@ -17,6 +17,7 @@ import {
   PiRpcSpawnError,
   SESSION_STATS_TIMEOUT_MS,
   type PiExitInfo,
+  type PiPromptDisposition,
   type PiRpcEvent,
   type PiSessionStats
 } from '../pi-rpc/process.js'
@@ -44,6 +45,8 @@ import {
   unsupportedUiRequestNotice
 } from './translate/notice.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { dialogTimeoutMs, extensionDialogForm, type ExtensionDialogForm } from './translate/elicitation.js'
+import { planUpdate, todoPlanEntries } from './translate/plan.js'
 import {
   COMPACTION_START_TEXT,
   compactionFallbackEndText,
@@ -79,6 +82,8 @@ type QueuedTurn = {
 }
 
 type PermissionResponse = Awaited<ReturnType<AcpClient['requestPermission']>>
+
+type HeldNotice = { notice: Notice; fallback?: { text: string; _meta?: Record<string, unknown> } }
 
 const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
   { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
@@ -305,7 +310,8 @@ export class SessionManager {
       conn: params.conn,
       clientFeatures: params.clientFeatures,
       fileCommands: params.fileCommands ?? [],
-      autoTitle: true
+      autoTitle: true,
+      announced: false
     })
 
     this.register(session)
@@ -392,6 +398,22 @@ export class PiAcpSession {
   // before completing a `session/prompt` request.
   private lastEmit: Promise<void> = Promise.resolve()
 
+  // Clients drop updates for a sessionId they don't know yet: notices raised while
+  // session/new is still running are held until `markAnnounced()`.
+  private announced: boolean
+  private heldNotices: HeldNotice[] = []
+
+  // Extension notifications raised before pi acknowledges a prompt. If pi reports the
+  // prompt as `handled` (an extension command), they are that command's output.
+  private promptAckPending = false
+  private ackNotices: HeldNotice[] = []
+
+  private readonly executingTools = new Map<string, string>()
+  private readonly openDialogs = new Set<AbortController>()
+
+  /** pi's auto-retry setting as last known by the adapter (get_state does not report it). */
+  autoRetryEnabled: boolean | null = null
+
   constructor(opts: {
     sessionId: string
     cwd: string
@@ -401,6 +423,7 @@ export class PiAcpSession {
     clientFeatures?: ClientFeatures
     fileCommands?: FileSlashCommand[]
     autoTitle?: boolean
+    announced?: boolean
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -410,6 +433,7 @@ export class PiAcpSession {
     this.clientFeatures = opts.clientFeatures ?? NO_CLIENT_FEATURES
     this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
+    this.announced = opts.announced ?? true
 
     this.proc.onEvent(ev => this.handlePiEvent(ev))
     onProcExit(this.proc, info => this.handleProcessExit(info))
@@ -434,6 +458,7 @@ export class PiAcpSession {
     this.processExited = true
     this.inAgentLoop = false
     this.cancelActiveCompaction()
+    this.closeOpenDialogs()
 
     for (const t of this.turnQueue.splice(0, this.turnQueue.length)) t.resolve('cancelled')
 
@@ -513,6 +538,7 @@ export class PiAcpSession {
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
+    this.closeOpenDialogs()
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
@@ -581,6 +607,10 @@ export class PiAcpSession {
 
   /** Sends `notice` to clients that support notices, else `fallback` (if any) as an agent message. */
   notify(notice: Notice, fallback?: { text: string; _meta?: Record<string, unknown> }): void {
+    if (!this.announced) {
+      this.heldNotices.push({ notice, fallback })
+      return
+    }
     if (this.clientFeatures.notices) {
       this.emit({ sessionUpdate: 'notice', ...notice })
       return
@@ -590,6 +620,21 @@ export class PiAcpSession {
       sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: fallback.text } satisfies ContentBlock,
       ...(fallback._meta ? { _meta: fallback._meta } : {})
+    })
+  }
+
+  /** The client now knows the sessionId: deliver the notices held until then. */
+  markAnnounced(): void {
+    if (this.announced) return
+    this.announced = true
+    for (const { notice, fallback } of this.heldNotices.splice(0)) this.notify(notice, fallback)
+  }
+
+  private emitText(text: string, _meta?: Record<string, unknown>): void {
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text } satisfies ContentBlock,
+      ...(_meta ? { _meta } : {})
     })
   }
 
@@ -741,6 +786,7 @@ export class PiAcpSession {
   }
 
   private cleanupToolCall(toolCallId: string): void {
+    this.executingTools.delete(toolCallId)
     this.currentToolCalls.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
     this.fileMutationToolCallIds.delete(toolCallId)
@@ -764,7 +810,15 @@ export class PiAcpSession {
     // Kick off pi, but completion is determined by pi events, not the RPC response.
     // The prompt RPC only acknowledges acceptance; retry, compaction, or queued
     // continuations may emit multiple `agent_end` events before `agent_settled`.
-    this.proc.prompt(t.message, t.images).catch(err => {
+    this.promptAckPending = true
+    const accepted = this.proc.prompt(t.message, t.images)
+    accepted
+      .then(disposition => this.handlePromptAccepted(disposition))
+      .catch(() => {
+        // A rejected prompt is handled below; settling a handled command is best-effort.
+      })
+    accepted.catch(err => {
+      this.releaseAckNotices(false)
       // A dead process settles the turn in handleProcessExit.
       if (this.processExited || this.proc.exited === true) return
       // If the subprocess errors before we get `agent_settled`, treat as error unless cancelled.
@@ -791,6 +845,34 @@ export class PiAcpSession {
       })
       void err
     })
+  }
+
+  private releaseAckNotices(asCommandOutput: boolean): void {
+    this.promptAckPending = false
+    for (const { notice, fallback } of this.ackNotices.splice(0)) {
+      if (asCommandOutput && fallback) this.emitText(fallback.text, fallback._meta)
+      else this.notify(notice, fallback)
+    }
+  }
+
+  /**
+   * pi answers an extension command (`/blackhole`, ...) with `handled` and emits no
+   * `agent_settled` unless the command started a run, so end the turn here.
+   */
+  private async handlePromptAccepted(disposition: PiPromptDisposition): Promise<void> {
+    const handled = disposition === 'handled'
+    this.releaseAckNotices(handled)
+    if (!handled) return
+
+    const turn = this.pendingTurn
+    if (!turn || this.inAgentLoop) return
+    try {
+      const state = (await this.proc.getState()) as { isStreaming?: unknown } | null
+      if (state?.isStreaming === true) return
+    } catch {
+      // Without pi's state, assume the command did not start a run.
+    }
+    if (this.pendingTurn === turn && !this.inAgentLoop) await this.settleTurn()
   }
 
   private handlePiEvent(ev: PiRpcEvent) {
@@ -901,6 +983,7 @@ export class PiAcpSession {
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
         let line: number | undefined
+        this.executingTools.set(toolCallId, toolName)
 
         if (isBashTool(toolName)) {
           const locations = toToolCallLocations(args, this.cwd)
@@ -1050,6 +1133,10 @@ export class PiAcpSession {
           ...(hasStructuredDiff ? {} : { rawOutput: result })
         })
 
+        const toolName = stringProp(ev, 'toolName') ?? this.executingTools.get(toolCallId) ?? ''
+        const planEntries = isError ? null : todoPlanEntries(toolName, result)
+        if (planEntries) this.emit(planUpdate(planEntries, this.clientFeatures.plan))
+
         this.cleanupToolCall(toolCallId)
         break
       }
@@ -1131,6 +1218,12 @@ export class PiAcpSession {
       return
     }
 
+    const form = this.clientFeatures.elicitation ? extensionDialogForm(ev) : null
+    if (form) {
+      await this.handleExtensionDialogForm(id, ev, form)
+      return
+    }
+
     if (method === 'select') {
       await this.handleExtensionSelect(ev, id)
       return
@@ -1150,15 +1243,53 @@ export class PiAcpSession {
     }
 
     if (method === 'notify') {
-      this.notify(extensionNotifyNotice(ev), {
-        text: stringProp(ev, 'message') ?? DEFAULT_NOTIFY_TITLE,
-        _meta: { piAcp: { notify: { level: stringProp(ev, 'notifyType') ?? 'info' } } }
-      })
+      const held: HeldNotice = {
+        notice: extensionNotifyNotice(ev),
+        fallback: {
+          text: stringProp(ev, 'message') ?? DEFAULT_NOTIFY_TITLE,
+          _meta: { piAcp: { notify: { level: stringProp(ev, 'notifyType') ?? 'info' } } }
+        }
+      }
+      if (this.promptAckPending) this.ackNotices.push(held)
+      else this.notify(held.notice, held.fallback)
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
       return
     }
 
     await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+  }
+
+  private async handleExtensionDialogForm(id: string, ev: PiRpcEvent, form: ExtensionDialogForm): Promise<void> {
+    const controller = new AbortController()
+    const timeoutMs = dialogTimeoutMs(ev)
+    // pi resolves a timed-out dialog itself; close the client's form too.
+    const timer = timeoutMs === null ? null : setTimeout(() => controller.abort(), timeoutMs)
+    this.openDialogs.add(controller)
+
+    const toolCallId = this.executingTools.size === 1 ? [...this.executingTools.keys()][0] : null
+    try {
+      const response = await this.conn.createElicitation(
+        {
+          mode: 'form',
+          sessionId: this.sessionId,
+          ...(toolCallId ? { toolCallId } : {}),
+          message: form.message,
+          requestedSchema: form.requestedSchema
+        },
+        controller.signal
+      )
+      await this.proc.sendExtensionUiResponse({ id, ...form.toAnswer(response) })
+    } catch {
+      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+    } finally {
+      if (timer) clearTimeout(timer)
+      this.openDialogs.delete(controller)
+    }
+  }
+
+  private closeOpenDialogs(): void {
+    for (const controller of this.openDialogs) controller.abort()
+    this.openDialogs.clear()
   }
 
   private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<void> {

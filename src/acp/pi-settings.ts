@@ -73,3 +73,10 @@ export function getQuietStartup(cwd: string): boolean {
 
   return false
 }
+
+/** pi's `retry.enabled` setting (default on), as a freshly started pi process reads it. */
+export function getAutoRetryEnabled(cwd: string): boolean {
+  const retry = getMergedSettings(cwd).retry
+  const enabled = isObject(retry) ? retry.enabled : undefined
+  return typeof enabled === 'boolean' ? enabled : true
+}

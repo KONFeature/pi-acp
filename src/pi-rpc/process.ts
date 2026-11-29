@@ -44,6 +44,8 @@ type PiRpcCommand =
   // Compaction
   | { type: 'compact'; id?: string; customInstructions?: string }
   | { type: 'set_auto_compaction'; id?: string; enabled: boolean }
+  // Retry
+  | { type: 'set_auto_retry'; id?: string; enabled: boolean }
   // Session
   | { type: 'get_session_stats'; id?: string }
   | { type: 'set_session_name'; id?: string; name: string }
@@ -69,6 +71,15 @@ type PiExtensionUiResponse =
   | { id: string; cancelled: true }
 
 export type PiRpcEvent = Record<string, unknown>
+
+/**
+ * How pi took a `prompt`: `handled` means an extension command or input handler consumed it
+ * without starting a run; `null` when pi did not say (older versions).
+ */
+export type PiPromptDisposition = 'started' | 'queued' | 'handled' | null
+
+/** Events emitted before anyone listens (e.g. extension notices at startup) are kept up to this count. */
+const MAX_EARLY_EVENTS = 100
 
 /** Maximum wait for an auxiliary context-usage update. */
 export const SESSION_STATS_TIMEOUT_MS = 1_000
@@ -117,6 +128,7 @@ export class PiRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
+  private earlyEvents: PiRpcEvent[] | null = []
   private exitHandlers: Array<(info: PiExitInfo) => void> = []
   private readonly preludeLines: string[] = []
   private exitInfo: PiExitInfo | null = null
@@ -154,6 +166,10 @@ export class PiRpcProcess {
         return
       }
 
+      if (this.earlyEvents) {
+        if (this.earlyEvents.length < MAX_EARLY_EVENTS) this.earlyEvents.push(msg as PiRpcEvent)
+        return
+      }
       for (const h of this.eventHandlers) h(msg as PiRpcEvent)
     })
 
@@ -256,8 +272,12 @@ export class PiRpcProcess {
     return proc
   }
 
+  /** The first handler also receives, right away, the events pi sent before it was registered. */
   onEvent(handler: (ev: PiRpcEvent) => void): () => void {
     this.eventHandlers.push(handler)
+    const early = this.earlyEvents
+    this.earlyEvents = null
+    if (early) for (const ev of early) handler(ev)
     return () => {
       this.eventHandlers = this.eventHandlers.filter(h => h !== handler)
     }
@@ -327,9 +347,11 @@ export class PiRpcProcess {
     return lines
   }
 
-  async prompt(message: string, images: unknown[] = []): Promise<void> {
+  async prompt(message: string, images: unknown[] = []): Promise<PiPromptDisposition> {
     const res = await this.request({ type: 'prompt', message, images })
     if (!res.success) throw new Error(`pi prompt failed: ${res.error ?? JSON.stringify(res.data)}`)
+    const disposition = (res.data as { disposition?: unknown } | undefined)?.disposition
+    return disposition === 'started' || disposition === 'queued' || disposition === 'handled' ? disposition : null
   }
 
   async abort(): Promise<void> {
@@ -395,6 +417,11 @@ export class PiRpcProcess {
   async setAutoCompaction(enabled: boolean): Promise<void> {
     const res = await this.request({ type: 'set_auto_compaction', enabled })
     if (!res.success) throw new Error(`pi set_auto_compaction failed: ${res.error ?? JSON.stringify(res.data)}`)
+  }
+
+  async setAutoRetry(enabled: boolean): Promise<void> {
+    const res = await this.request({ type: 'set_auto_retry', enabled })
+    if (!res.success) throw new Error(`pi set_auto_retry failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 
   async getSessionStats(timeoutMs?: number): Promise<PiSessionStats> {

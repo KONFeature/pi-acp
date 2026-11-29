@@ -2,6 +2,8 @@ import {
   methods,
   type AgentContext,
   type ClientCapabilities,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification
@@ -13,15 +15,30 @@ export type ClientFeatures = {
   compaction: boolean
   /** `notice` (`clientCapabilities.session.notices`). */
   notices: boolean
+  /** Form-mode `elicitation/create` (`clientCapabilities.elicitation.form`). */
+  elicitation: boolean
+  /** `plan_update` / `plan_removed` (`clientCapabilities.plan`). */
+  plan: boolean
+  /** `type: "boolean"` config options (`clientCapabilities.session.configOptions.boolean`). */
+  booleanConfigOptions: boolean
 }
 
-export const NO_CLIENT_FEATURES: ClientFeatures = { compaction: false, notices: false }
+export const NO_CLIENT_FEATURES: ClientFeatures = {
+  compaction: false,
+  notices: false,
+  elicitation: false,
+  plan: false,
+  booleanConfigOptions: false
+}
 
 export function clientFeaturesFrom(capabilities: ClientCapabilities | null | undefined): ClientFeatures {
   const session = capabilities?.session
   return {
     compaction: session?.compaction != null,
-    notices: session?.notices != null
+    notices: session?.notices != null,
+    elicitation: capabilities?.elicitation?.form != null,
+    plan: capabilities?.plan != null,
+    booleanConfigOptions: session?.configOptions?.boolean != null
   }
 }
 
@@ -29,6 +46,7 @@ export function clientFeaturesFrom(capabilities: ClientCapabilities | null | und
 export interface AcpClient {
   sessionUpdate(params: SessionNotification): Promise<void>
   requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>
+  createElicitation(params: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse>
 }
 
 /**
@@ -53,5 +71,11 @@ export class AcpClientBridge implements AcpClient {
 
   async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     return await this.require().request(methods.client.session.requestPermission, params)
+  }
+
+  async createElicitation(params: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse> {
+    return await this.require().request(methods.client.elicitation.create, params, {
+      ...(signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : {})
+    })
   }
 }

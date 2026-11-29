@@ -21,7 +21,10 @@ import {
   type DeleteSessionRequest,
   type DeleteSessionResponse,
   type CloseSessionRequest,
-  type CloseSessionResponse
+  type CloseSessionResponse,
+  type PlanEntry,
+  type ResumeSessionRequest,
+  type ResumeSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
 import { updateAvailableNotice } from './translate/notice.js'
@@ -33,6 +36,7 @@ import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
 import { compactionReplayUpdate, manualCompactionText } from './translate/pi-compaction.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { planUpdate, todoPlanEntries } from './translate/plan.js'
 import {
   bashCommand,
   bashExitCode,
@@ -44,8 +48,8 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
-import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
-import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
+import { loadSlashCommands, parseCommandArgs, toAvailableCommands, type FileSlashCommand } from './slash-commands.js'
+import { getAgentDir, getAutoRetryEnabled, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { isAbsolute } from 'node:path'
@@ -62,6 +66,11 @@ type AdvertisedModel = {
 
 const MODEL_CONFIG_ID = 'model'
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
+const AUTO_COMPACTION_CONFIG_ID = 'auto_compaction'
+const AUTO_RETRY_CONFIG_ID = 'auto_retry'
+
+/** Boolean toggles, offered only to clients that advertise boolean config options. */
+type SessionToggles = { autoRetryEnabled: boolean } | null
 
 function builtinAvailableCommands(): AvailableCommand[] {
   return [
@@ -105,6 +114,23 @@ function builtinAvailableCommands(): AvailableCommand[] {
   ]
 }
 
+async function availableCommands(
+  proc: PiRpcProcess,
+  fileCommands: FileSlashCommand[],
+  enableSkillCommands: boolean
+): Promise<AvailableCommand[]> {
+  try {
+    const { commands } = toAvailableCommandsFromPiGetCommands(await proc.getCommands(), {
+      enableSkillCommands,
+      includeExtensionCommands: true
+    })
+    return mergeCommands(commands, builtinAvailableCommands())
+  } catch {
+    // Fall back to file-based prompt templates (legacy behavior).
+    return mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
+  }
+}
+
 function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableCommand[] {
   // Preserve order, de-dupe by name (first wins).
   const out: AvailableCommand[] = []
@@ -139,6 +165,39 @@ export class PiAcpAgent {
 
   constructor(conn: AcpClient) {
     this.conn = conn
+  }
+
+  private togglesFor(session: PiAcpSession): SessionToggles {
+    if (!this.clientFeatures.booleanConfigOptions) return null
+    session.autoRetryEnabled ??= getAutoRetryEnabled(session.cwd)
+    return { autoRetryEnabled: session.autoRetryEnabled }
+  }
+
+  /**
+   * Updates that need the client to know the sessionId (clients ignore notifications for
+   * unknown sessions), sent once the session/new, load or resume response is out.
+   */
+  private scheduleSessionFollowUps(session: PiAcpSession, cwd: string, fileCommands: FileSlashCommand[]): void {
+    const enableSkillCommands = getEnableSkillCommands(cwd)
+    setTimeout(() => {
+      // If the client ignores the startup info now, it is still sent with the first prompt.
+      session.sendStartupInfoIfPending()
+      session.markAnnounced()
+
+      void (async () => {
+        // Real context usage before the first prompt, so the window size is right.
+        await session.publishContextUsage()
+        await this.conn.sessionUpdate({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: await availableCommands(session.proc, fileCommands, enableSkillCommands)
+          }
+        })
+      })().catch(() => {
+        // The client may have disconnected before the follow-up updates.
+      })
+    }, 0)
   }
 
   private cleanupFailedNewSession(sessionId: string, state?: any | null): void {
@@ -269,11 +328,10 @@ export class PiAcpAgent {
           embeddedContext: process.env.PI_ACP_ENABLE_EMBEDDED_CONTEXT === 'true'
         },
         sessionCapabilities: {
-          // **UNSTABLE** ACP capability used by Zed's codex-acp adapter.
-          // Enables a native session picker in clients that support it.
           list: {},
           delete: {},
-          close: {}
+          close: {},
+          resume: {}
         }
       }
     }
@@ -287,7 +345,6 @@ export class PiAcpAgent {
     this.lastSessionCwd = params.cwd
 
     const fileCommands = loadSlashCommands(params.cwd)
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
 
     // Pi doesn't support mcpServers, but we accept and store.
     const session = await this.sessions.create({
@@ -360,7 +417,7 @@ export class PiAcpAgent {
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       if (stateErr) throw stateErr
-      configuration = await getSessionConfiguration(session.proc, { state, availableModels })
+      configuration = await getSessionConfiguration(session.proc, { state, availableModels }, this.togglesFor(session))
     } catch (err) {
       this.cleanupFailedNewSession(session.sessionId, state)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
@@ -404,50 +461,9 @@ export class PiAcpAgent {
       }
     }
 
-    // Try to send it immediately after session/new returns; if the client ignores it,
-    // it will still be emitted as the first chunk of the first prompt.
-    if (preludeText) setTimeout(() => session.sendStartupInfoIfPending(), 0)
-    if (updateAsNotice) setTimeout(() => session.notify(updateAsNotice), 0)
-
-    // Advertise slash commands (ACP: available_commands_update)
-    // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
-    // So we must send this *after* the session/new response has been delivered.
-    setTimeout(() => {
-      void (async () => {
-        // Publish real context usage now that the client knows the sessionId (clients ignore
-        // notifications for unknown sessions), so the window size is correct before the first prompt.
-        await session.publishContextUsage()
-
-        try {
-          const pi = (await session.proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // Fall back to file-based prompt templates (legacy behavior).
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })().catch(() => {
-        // The client may have disconnected before the follow-up updates.
-      })
-    }, 0)
+    // Held by the session until the client knows the sessionId.
+    if (updateAsNotice) session.notify(updateAsNotice)
+    this.scheduleSessionFollowUps(session, params.cwd, fileCommands)
 
     return response
   }
@@ -873,6 +889,9 @@ export class PiAcpAgent {
         }
 
         await session.proc.setAutoCompaction(enabled)
+        if (this.clientFeatures.booleanConfigOptions) {
+          await emitConfigOptionsUpdate(this.conn, session, this.togglesFor(session))
+        }
 
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
@@ -951,7 +970,6 @@ export class PiAcpAgent {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
 
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const session = await this.restoreSession(params.sessionId, {
       cwd: params.cwd,
       mcpServers: params.mcpServers
@@ -959,7 +977,7 @@ export class PiAcpAgent {
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
-      configuration = await getSessionConfiguration(proc)
+      configuration = await getSessionConfiguration(proc, undefined, this.togglesFor(session))
     } catch (err) {
       this.sessions.close(session.sessionId)
       throw err
@@ -981,6 +999,7 @@ export class PiAcpAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    let plan: PlanEntry[] | null = null
 
     for (const [index, m] of messages.entries()) {
       const role = String(m?.role ?? '')
@@ -1023,6 +1042,7 @@ export class PiAcpAgent {
         const toolCallId = String((m as any)?.toolCallId ?? crypto.randomUUID())
         const isError = Boolean((m as any)?.isError)
         const isBash = isBashTool(toolName)
+        if (!isError) plan = todoPlanEntries(toolName, m) ?? plan
 
         if (isBash) {
           const text = bashResultText(m)
@@ -1082,6 +1102,14 @@ export class PiAcpAgent {
       }
     }
 
+    // The todo list as of the last manage_todo_list call.
+    if (plan?.length) {
+      await this.conn.sessionUpdate({
+        sessionId: session.sessionId,
+        update: planUpdate(plan, this.clientFeatures.plan)
+      })
+    }
+
     const response = {
       configOptions,
       models,
@@ -1093,41 +1121,37 @@ export class PiAcpAgent {
       }
     }
 
-    // Advertise slash commands after the response so the client knows the session exists.
-    setTimeout(() => {
-      void (async () => {
-        await session.publishContextUsage()
-
-        try {
-          const pi = (await proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // fall back
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    this.scheduleSessionFollowUps(session, params.cwd, fileCommands)
 
     return response
+  }
+
+  /** Like session/load without the history replay: the client already shows it. */
+  async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    if (!isAbsolute(params.cwd)) {
+      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
+    }
+
+    this.lastSessionCwd = params.cwd
+    const live = this.sessions.maybeGet(params.sessionId)
+    const session = await this.restoreSession(params.sessionId, {
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ?? []
+    })
+
+    let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
+    try {
+      configuration = await getSessionConfiguration(session.proc, undefined, this.togglesFor(session))
+    } catch (err) {
+      // Only drop a pi process this request started.
+      if (!live) this.sessions.close(session.sessionId)
+      throw err
+    }
+
+    ;(this.sessions as any).evictIdleSessions?.(session.sessionId)
+    this.scheduleSessionFollowUps(session, session.cwd, loadSlashCommands(session.cwd))
+
+    return { configOptions: configuration.configOptions, modes: configuration.modes }
   }
 
   /**
@@ -1179,7 +1203,7 @@ export class PiAcpAgent {
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
     const session = await this.restoreSession(params.sessionId)
     await setSessionModel(session.proc, params.modelId)
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await emitConfigOptionsUpdate(this.conn, session, this.togglesFor(session))
     await session.publishContextUsage()
   }
 
@@ -1193,7 +1217,7 @@ export class PiAcpAgent {
 
     await session.proc.setThinkingLevel(mode)
 
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await emitConfigOptionsUpdate(this.conn, session, this.togglesFor(session))
 
     return {}
   }
@@ -1203,11 +1227,19 @@ export class PiAcpAgent {
     const configId = String(params.configId)
     let modelChanged = false
 
-    if (typeof params.value !== 'string') {
+    if (configId === AUTO_COMPACTION_CONFIG_ID || configId === AUTO_RETRY_CONFIG_ID) {
+      if (typeof params.value !== 'boolean') {
+        throw RequestError.invalidParams(`Expected boolean value for config option: ${configId}`)
+      }
+      if (configId === AUTO_COMPACTION_CONFIG_ID) {
+        await session.proc.setAutoCompaction(params.value)
+      } else {
+        await session.proc.setAutoRetry(params.value)
+        session.autoRetryEnabled = params.value
+      }
+    } else if (typeof params.value !== 'string') {
       throw RequestError.invalidParams(`Expected string value for config option: ${configId}`)
-    }
-
-    if (configId === MODEL_CONFIG_ID) {
+    } else if (configId === MODEL_CONFIG_ID) {
       await setSessionModel(session.proc, params.value)
       modelChanged = true
     } else if (configId === THOUGHT_LEVEL_CONFIG_ID) {
@@ -1220,7 +1252,7 @@ export class PiAcpAgent {
       throw RequestError.invalidParams(`Unknown config option: ${configId}`)
     }
 
-    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    const configOptions = await emitConfigOptionsUpdate(this.conn, session, this.togglesFor(session))
     // A different model can mean a different context window; refresh it immediately.
     if (modelChanged) await session.publishContextUsage()
     return { configOptions }
@@ -1258,7 +1290,8 @@ async function getThinkingState(
 
 async function getSessionConfiguration(
   proc: PiRpcProcess,
-  pre?: { state?: any | null; availableModels?: any | null }
+  pre?: { state?: any | null; availableModels?: any | null },
+  toggles: SessionToggles = null
 ): Promise<{
   configOptions: SessionConfigOption[]
   models: {
@@ -1278,7 +1311,14 @@ async function getSessionConfiguration(
   const [models, modes] = await Promise.all([getModelState(proc, { ...pre, state }), getThinkingState(proc, { state })])
 
   return {
-    configOptions: buildConfigOptions({ models, modes }),
+    configOptions: buildConfigOptions({
+      models,
+      modes,
+      toggles: toggles && {
+        autoCompaction: state?.autoCompactionEnabled !== false,
+        autoRetry: toggles.autoRetryEnabled
+      }
+    }),
     models,
     modes
   }
@@ -1297,6 +1337,7 @@ function buildConfigOptions(state: {
     }>
     currentModeId: string
   }
+  toggles?: { autoCompaction: boolean; autoRetry: boolean } | null
 }): SessionConfigOption[] {
   const configOptions: SessionConfigOption[] = [
     {
@@ -1328,6 +1369,25 @@ function buildConfigOptions(state: {
         description: model.description ?? null
       }))
     })
+  }
+
+  if (state.toggles) {
+    configOptions.push(
+      {
+        type: 'boolean',
+        id: AUTO_COMPACTION_CONFIG_ID,
+        name: 'Auto-compaction',
+        description: "Compact the context automatically near the model's limit (saved in pi's global settings)",
+        currentValue: state.toggles.autoCompaction
+      },
+      {
+        type: 'boolean',
+        id: AUTO_RETRY_CONFIG_ID,
+        name: 'Auto-retry',
+        description: "Retry automatically on overload, rate limit and server errors (saved in pi's global settings)",
+        currentValue: state.toggles.autoRetry
+      }
+    )
   }
 
   return configOptions
@@ -1402,10 +1462,11 @@ async function getModelState(
 
 async function emitConfigOptionsUpdate(
   conn: AcpClient,
-  sessionId: string,
-  proc: PiRpcProcess
+  session: PiAcpSession,
+  toggles: SessionToggles
 ): Promise<SessionConfigOption[]> {
-  const { configOptions, modes } = await getSessionConfiguration(proc)
+  const { sessionId, proc } = session
+  const { configOptions, modes } = await getSessionConfiguration(proc, undefined, toggles)
 
   await conn.sessionUpdate({
     sessionId,
