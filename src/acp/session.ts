@@ -37,7 +37,7 @@ import {
 import {
   DEFAULT_NOTIFY_TITLE,
   autoRetryEndFallback,
-  autoRetryEndNotice,
+  autoRetrySucceededNotice,
   autoRetryStartNotice,
   extensionNotifyNotice,
   formatAutoRetryMessage,
@@ -433,6 +433,7 @@ export class PiAcpSession {
   private handleProcessExit(info: PiExitInfo): void {
     this.processExited = true
     this.inAgentLoop = false
+    this.cancelActiveCompaction()
 
     for (const t of this.turnQueue.splice(0, this.turnQueue.length)) t.resolve('cancelled')
 
@@ -607,8 +608,15 @@ export class PiAcpSession {
       })
   }
 
+  private cancelActiveCompaction(): void {
+    if (!this.activeCompactionId) return
+    this.emit(compactionOutcomeUpdate(this.activeCompactionId, { status: 'cancelled' }))
+    this.activeCompactionId = null
+  }
+
   private handleCompactionStart(ev: PiRpcEvent): void {
     if (this.clientFeatures.compaction) {
+      this.cancelActiveCompaction()
       this.activeCompactionId = crypto.randomUUID()
       this.emit(compactionInProgressUpdate(this.activeCompactionId))
       return
@@ -635,8 +643,6 @@ export class PiAcpSession {
         content: { type: 'text', text: compactionFallbackEndText(outcome) } satisfies ContentBlock
       })
     }
-
-    if (outcome.status === 'completed') void this.publishContextUsage()
   }
 
   private async flushEmits(): Promise<void> {
@@ -1066,7 +1072,15 @@ export class PiAcpSession {
       }
 
       case 'auto_retry_end': {
-        this.notify(autoRetryEndNotice(ev), { text: autoRetryEndFallback(ev) })
+        // A final retry failure decides the turn's outcome: keep it in the transcript, not in a notice.
+        if (ev.success === false) {
+          this.emit({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: autoRetryEndFallback(ev) } satisfies ContentBlock
+          })
+        } else {
+          this.notify(autoRetrySucceededNotice(ev), { text: autoRetryEndFallback(ev) })
+        }
         break
       }
 

@@ -31,11 +31,8 @@ export function autoRetryStartNotice(ev: PiRpcEvent): Notice {
   return withDescription('warning', formatAutoRetryMessage(ev), stringField(ev, 'errorMessage'))
 }
 
-export function autoRetryEndNotice(ev: PiRpcEvent): Notice {
-  if (ev.success === false) {
-    return withDescription('error', 'Retry failed', stringField(ev, 'finalError'))
-  }
-
+/** Notice for a successful retry; a final failure is reported in the transcript instead. */
+export function autoRetrySucceededNotice(ev: PiRpcEvent): Notice {
   const attempt = Number(ev.attempt)
   const title =
     Number.isFinite(attempt) && ev.attempt != null ? `Retry succeeded (attempt ${attempt})` : 'Retry succeeded'
@@ -69,7 +66,7 @@ export function unsupportedUiRequestNotice(method: string): Notice {
 
 export function updateAvailableNotice(updateText: string): Notice {
   const runIndex = updateText.indexOf(' Run: ')
-  if (runIndex < 0) return { severity: 'info', title: updateText.trim() }
+  if (runIndex <= 0) return { severity: 'info', title: updateText.trim() }
 
   return {
     severity: 'info',

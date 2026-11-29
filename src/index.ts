@@ -49,11 +49,13 @@ const output = new ReadableStream<Uint8Array>({
   }
 })
 
-const stream = ndJsonStream(input, output)
+// SDK 2.x caps incoming lines at 32 MiB; inline base64 images can exceed that, and an
+// oversized line closes the whole connection.
+const stream = ndJsonStream(input, output, { maxMessageBytes: 256 * 1024 * 1024 })
 
 const client = new AcpClientBridge()
 const piAgent = new PiAcpAgent(client)
-createPiAcpApp(piAgent)
+const connection = createPiAcpApp(piAgent)
   .onConnect(connection => client.bind(connection.client))
   .connect(stream)
 
@@ -71,6 +73,8 @@ function shutdown() {
   }
 }
 
+// A transport failure (e.g. an oversized line) closes the connection while stdin stays open.
+void connection.closed.then(shutdown, shutdown)
 process.stdin.on('end', shutdown)
 process.stdin.on('close', shutdown)
 

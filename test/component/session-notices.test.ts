@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpSession } from '../../src/acp/session.js'
 import {
-  autoRetryEndNotice,
+  autoRetrySucceededNotice,
   autoRetryStartNotice,
   extensionNotifyNotice,
   updateAvailableNotice
@@ -36,16 +36,11 @@ test('notice builders: auto retry start/end', () => {
     }
   )
   assert.deepEqual(autoRetryStartNotice({}), { severity: 'warning', title: 'Retrying...' })
-  assert.deepEqual(autoRetryEndNotice({ success: true, attempt: 2 }), {
+  assert.deepEqual(autoRetrySucceededNotice({ success: true, attempt: 2 }), {
     severity: 'info',
     title: 'Retry succeeded (attempt 2)'
   })
-  assert.deepEqual(autoRetryEndNotice({ success: true }), { severity: 'info', title: 'Retry succeeded' })
-  assert.deepEqual(autoRetryEndNotice({ success: false, finalError: 'boom' }), {
-    severity: 'error',
-    title: 'Retry failed',
-    description: 'boom'
-  })
+  assert.deepEqual(autoRetrySucceededNotice({ success: true }), { severity: 'info', title: 'Retry succeeded' })
 })
 
 test('notice builders: extension notify splits title and description', () => {
@@ -71,13 +66,14 @@ test('notice builders: update available notice', () => {
     severity: 'info',
     title: 'New version available: v2'
   })
+  assert.deepEqual(updateAvailableNotice(' Run: npm i -g pkg'), { severity: 'info', title: 'Run: npm i -g pkg' })
 })
 
 test('PiAcpSession: sends retry notices to notice-capable clients', async () => {
   const { proc, updates, settle } = setup(true)
 
   proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: 'rate limit' })
-  proc.emit({ type: 'auto_retry_end', success: false, attempt: 2, finalError: 'rate limit' })
+  proc.emit({ type: 'auto_retry_end', success: true, attempt: 2 })
   await settle()
 
   assert.deepEqual(updates(), [
@@ -87,7 +83,20 @@ test('PiAcpSession: sends retry notices to notice-capable clients', async () => 
       title: 'Retrying (attempt 1/2, waiting 1s)...',
       description: 'rate limit'
     },
-    { sessionUpdate: 'notice', severity: 'error', title: 'Retry failed', description: 'rate limit' }
+    { sessionUpdate: 'notice', severity: 'info', title: 'Retry succeeded (attempt 2)' }
+  ])
+})
+
+test('PiAcpSession: keeps a final retry failure in the transcript for notice-capable clients', async () => {
+  const { proc, updates, settle } = setup(true)
+
+  proc.emit({ type: 'auto_retry_end', success: false, attempt: 2, finalError: 'rate limit' })
+  proc.emit({ type: 'auto_retry_end', success: false, attempt: 2 })
+  await settle()
+
+  assert.deepEqual(updates(), [
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Retry failed: rate limit' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Retry failed.' } }
   ])
 })
 
