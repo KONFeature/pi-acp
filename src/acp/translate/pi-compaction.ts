@@ -67,9 +67,13 @@ export const COMPACTION_START_TEXT = 'Context nearing limit, running automatic c
 export const COMPACTION_END_TEXT = 'Automatic compaction finished; context was summarized to continue the session.'
 
 export function compactionReplayUpdate(message: Record<string, unknown>, index: number): CompactionUpdate {
+  // The timestamp identifies the compaction across loads; the index only backs up a missing one.
   const timestamp = message.timestamp
-  const key = typeof timestamp === 'number' || typeof timestamp === 'string' ? String(timestamp) : String(index)
-  return compactionOutcomeUpdate(`pi-compaction-${key}-${index}`, {
+  const id =
+    typeof timestamp === 'number' || (typeof timestamp === 'string' && timestamp)
+      ? `pi-compaction-${timestamp}`
+      : `pi-compaction-index-${index}`
+  return compactionOutcomeUpdate(id, {
     status: 'completed',
     summary: typeof message.summary === 'string' ? message.summary : null,
     tokensBefore: numberOrNull(message.tokensBefore),

@@ -494,6 +494,7 @@ export class PiAcpSession {
   private fail(error: Error): void {
     if (this.disposed || this.terminalError) return
     this.failUnfinishedToolCalls()
+    this.cancelActiveCompaction()
     this.terminalError = toPromptError(error)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
   }
@@ -765,8 +766,15 @@ export class PiAcpSession {
     this.emitImmediate(update, customMessage)
   }
 
+  private cancelActiveCompaction(): void {
+    if (!this.activeCompactionId) return
+    this.emit(compactionOutcomeUpdate(this.activeCompactionId, { status: 'cancelled' }))
+    this.activeCompactionId = null
+  }
+
   private handleCompactionStart(ev: PiRpcEvent): void {
     if (this.clientFeatures.compaction) {
+      this.cancelActiveCompaction()
       this.activeCompactionId = crypto.randomUUID()
       this.emit(compactionInProgressUpdate(this.activeCompactionId))
       return

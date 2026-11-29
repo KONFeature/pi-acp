@@ -303,7 +303,7 @@ export class PiAcpAgent {
       // Zed currently uses ClientCapabilities._meta["terminal-auth"] to decide whether to show
       // the "Authenticate" banner/button. If not supported, we still return the method for the registry.
       authMethods: getAuthMethods({
-        supportsTerminalAuthMeta: (params as any)?.clientCapabilities?._meta?.['terminal-auth'] === true
+        supportsTerminalAuthMeta: params.clientCapabilities?._meta?.['terminal-auth'] === true
       }),
       _meta: { steering: { supported: true } },
       agentCapabilities: {
@@ -464,7 +464,9 @@ export class PiAcpAgent {
         // notifications for unknown sessions), so the window size is correct before the first prompt.
         await session.publishContextUsage()
         await this.publishAvailableCommands(session.sessionId, piCommands, enableSkillCommands)
-      })()
+      })().catch(() => {
+        // The client may have disconnected before the follow-up updates.
+      })
     }, 0)
 
     return response
@@ -569,6 +571,7 @@ export class PiAcpAgent {
       if (cmd === 'compact') {
         const customInstructions = args.join(' ').trim() || undefined
         const res = await session.proc.compact(customInstructions)
+        await session.publishContextUsage()
 
         // Capable clients get the compaction entry from pi's manual compaction_start/compaction_end events.
         if (!session.clientFeatures?.compaction) {

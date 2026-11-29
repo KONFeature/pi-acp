@@ -8,9 +8,20 @@ import { PiAcpSession } from '../../src/acp/session.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
+class ExitingPiRpcProcess extends FakePiRpcProcess {
+  private exitHandlers: Array<(error: Error) => void> = []
+  onExit(handler: (error: Error) => void) {
+    this.exitHandlers.push(handler)
+    return () => {}
+  }
+  exit() {
+    for (const handler of this.exitHandlers) handler(new Error('pi process exited (code=1, signal=null)'))
+  }
+}
+
 function makeSession(compaction: boolean) {
   const conn = new FakeAgentSideConnection()
-  const proc = new FakePiRpcProcess()
+  const proc = new ExitingPiRpcProcess()
   const session = new PiAcpSession({
     sessionId: 's1',
     cwd: process.cwd(),
@@ -140,13 +151,35 @@ test('compaction (capable): a failed automatic compaction closes its entry and f
   assert.equal(updatesOf(conn, 'agent_message_chunk').length, 0)
 })
 
-test('compaction (capable): failed end does not query context usage', async () => {
-  const { proc } = makeSession(true)
+test('compaction (capable): a new start cancels a dangling in-progress entry', async () => {
+  const { conn, proc } = makeSession(true)
 
-  proc.emit({ type: 'compaction_end', reason: 'threshold', aborted: false, willRetry: false, errorMessage: 'x' })
+  proc.emit({ type: 'compaction_start', reason: 'threshold' })
+  proc.emit({ type: 'compaction_start', reason: 'manual' })
   await tick()
 
-  assert.equal(proc.getSessionStatsCount, 0)
+  const [first, cancelled, second] = updatesOf(conn, 'compaction_update')
+  assert.equal(first.status, 'in_progress')
+  assert.deepEqual(cancelled, {
+    sessionUpdate: 'compaction_update',
+    compactionId: first.compactionId,
+    status: 'cancelled'
+  })
+  assert.equal(second.status, 'in_progress')
+  assert.notEqual(second.compactionId, first.compactionId)
+})
+
+test('compaction (capable): pi exiting mid-compaction cancels the entry', async () => {
+  const { conn, proc } = makeSession(true)
+
+  proc.emit({ type: 'compaction_start', reason: 'threshold' })
+  proc.exit()
+  await tick()
+
+  assert.deepEqual(
+    updatesOf(conn, 'compaction_update').map(u => u.status),
+    ['in_progress', 'cancelled']
+  )
 })
 
 test('compaction (fallback): new event names produce text', async () => {
@@ -227,14 +260,16 @@ async function runCompactCommand(compaction: boolean) {
   ;(agent as any).sessions = new FakeSessions(session)
 
   const res = await agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: '/compact' }] } as any)
+  const updatesAtResponse = conn.updates.length
   await tick()
-  return { conn, res }
+  return { conn, res, updatesAtResponse }
 }
 
 test('/compact (capable): produces exactly one compaction entry and no text', async () => {
-  const { conn, res } = await runCompactCommand(true)
+  const { conn, res, updatesAtResponse } = await runCompactCommand(true)
 
   assert.equal(res.stopReason, 'end_turn')
+  assert.equal(updatesAtResponse, conn.updates.length, 'all updates are delivered before the response')
   assert.deepEqual(
     updatesOf(conn, 'compaction_update').map(u => u.status),
     ['in_progress', 'completed']
@@ -316,7 +351,7 @@ test('loadSession (capable): replays compactionSummary as a completed compaction
   const [update] = updatesOf(conn, 'compaction_update')
   assert.equal(update.status, 'completed')
   assert.deepEqual(update.summary, [{ type: 'text', text: 'Earlier chat' }])
-  assert.equal(update.compactionId, 'pi-compaction-1700000000000-1')
+  assert.equal(update.compactionId, 'pi-compaction-1700000000000')
 })
 
 test('loadSession (fallback): ignores compactionSummary messages', async () => {
