@@ -29,6 +29,9 @@ function withOutdatedPiOnPath(): () => void {
   }
 }
 
+// The update check spawns `npm` without a shell, which can't run Windows' npm.cmd.
+const skipOnWindows = { skip: process.platform === 'win32' && 'update check needs a POSIX npm on PATH' }
+
 async function newSessionWith(notices: boolean) {
   const notified: Notice[] = []
   const startupInfos: string[] = []
@@ -78,7 +81,7 @@ async function newSessionWith(notices: boolean) {
   }
 }
 
-test('newSession: notice-capable clients get the update as a notice, not startup info', async () => {
+test('newSession: notice-capable clients get the update as a notice, not startup info', skipOnWindows, async () => {
   const restore = withOutdatedPiOnPath()
   try {
     const { res, notified, startupInfos } = await newSessionWith(true)
@@ -97,7 +100,7 @@ test('newSession: notice-capable clients get the update as a notice, not startup
   }
 })
 
-test('newSession: other clients keep the update line in the startup info', async () => {
+test('newSession: other clients keep the update line in the startup info', skipOnWindows, async () => {
   const restore = withOutdatedPiOnPath()
   try {
     const { notified, startupInfos } = await newSessionWith(false)
