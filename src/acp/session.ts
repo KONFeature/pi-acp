@@ -1,6 +1,7 @@
 import type {
   ContentBlock,
   McpServer,
+  Notice,
   PermissionOption,
   SessionUpdate,
   ToolCallContent,
@@ -20,6 +21,16 @@ import {
 } from '../pi-rpc/process.js'
 import { toPromptError } from './prompt-error.js'
 import { buildExtensionUiForm, type FormElicitationSupport } from './extension-ui-form.js'
+import { NO_CLIENT_FEATURES, type ClientFeatures } from './client-features.js'
+import { getAutoRetryEnabled } from './pi-settings.js'
+import {
+  autoRetryStartNotice,
+  autoRetrySucceededNotice,
+  extensionNotifyNotice,
+  unsupportedUiRequestNotice
+} from './translate/notice.js'
+import { compactionUpdate } from './translate/pi-compaction.js'
+import { planUpdate, todoPlanEntries } from './translate/plan.js'
 import { SessionStore } from './session-store.js'
 import {
   bashCommand,
@@ -41,6 +52,7 @@ type SessionCreateParams = {
   conn: AcpClient
   piCommand?: string
   formElicitation?: FormElicitationSupport
+  clientFeatures?: ClientFeatures
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -289,7 +301,8 @@ export class SessionManager {
       conn: params.conn,
       autoTitle: true,
       announced: false,
-      formElicitation: params.formElicitation
+      formElicitation: params.formElicitation,
+      clientFeatures: params.clientFeatures
     })
 
     this.sessions.set(sessionId, session)
@@ -321,7 +334,8 @@ export class SessionManager {
       conn: params.conn,
       autoTitle: false,
       announced: false,
-      formElicitation: params.formElicitation
+      formElicitation: params.formElicitation,
+      clientFeatures: params.clientFeatures
     })
 
     this.sessions.set(sessionId, session)
@@ -352,6 +366,12 @@ export class PiAcpSession {
   private readonly conn: AcpClient
 
   private readonly formElicitation: FormElicitationSupport
+  readonly clientFeatures: ClientFeatures
+  private activeCompactionId: string | null = null
+  // Extension notifications raised before pi acknowledges the latest prompt.
+  private heldNotifications: PiRpcEvent[] | null = null
+  private readonly openForms = new Set<AbortController>()
+  private readonly executingToolCalls = new Set<string>()
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -436,6 +456,7 @@ export class PiAcpSession {
     /** False until the client knows the session; see announce(). */
     announced?: boolean
     formElicitation?: FormElicitationSupport
+    clientFeatures?: ClientFeatures
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -446,6 +467,8 @@ export class PiAcpSession {
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
     this.formElicitation = opts.formElicitation ?? { enabled: false }
+    this.clientFeatures = opts.clientFeatures ?? NO_CLIENT_FEATURES
+    if (this.clientFeatures.booleanConfigOptions) this.proc.autoRetryEnabled ??= getAutoRetryEnabled(this.cwd)
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
@@ -457,6 +480,7 @@ export class PiAcpSession {
     this.cancelRequested = true
     this.unsubscribeEvents()
     this.unsubscribeExit()
+    this.abortOpenForms()
     this.settleTurns()
     this.proc.dispose?.()
   }
@@ -477,6 +501,8 @@ export class PiAcpSession {
   private fail(error: Error): void {
     if (this.disposed || this.terminalError) return
     this.failUnfinishedToolCalls()
+    this.cancelActiveCompaction()
+    this.abortOpenForms()
     this.terminalError = toPromptError(error)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
   }
@@ -519,6 +545,14 @@ export class PiAcpSession {
       // If a turn is already running, enqueue.
       if (this.pendingTurn || this.untrackedRun) {
         this.turnQueue.push(queued)
+
+        if (this.sendNotice({ severity: 'info', title: `Queued message (position ${this.turnQueue.length}).` })) {
+          this.emit({
+            sessionUpdate: 'session_info_update',
+            _meta: { piAcp: { queueDepth: this.turnQueue.length, running: true } }
+          })
+          return
+        }
 
         // Best-effort: notify client that a prompt was queued.
         // This doesn't work in Zed yet, needs to be revisited
@@ -569,15 +603,18 @@ export class PiAcpSession {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
     this.cancelCount++
+    this.abortOpenForms()
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
       for (const t of queued) t.resolve('cancelled')
 
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Cleared queued prompts.' }
-      })
+      if (!this.sendNotice({ severity: 'info', title: 'Cleared queued prompts.' })) {
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Cleared queued prompts.' }
+        })
+      }
       this.emit({
         sessionUpdate: 'session_info_update',
         _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) || this.untrackedRun } }
@@ -643,6 +680,40 @@ export class PiAcpSession {
     } catch {
       // Auto-titling is best-effort and must not fail the completed prompt.
     }
+  }
+
+  /** False when the client can't show notices, so the caller sends its text instead. */
+  sendNotice(notice: Notice): boolean {
+    if (!this.clientFeatures.notices) return false
+    this.emit({ sessionUpdate: 'notice', ...notice })
+    return true
+  }
+
+  private cancelActiveCompaction(): void {
+    if (!this.activeCompactionId) return
+    this.emit(compactionUpdate(this.activeCompactionId, { aborted: true }))
+    this.activeCompactionId = null
+  }
+
+  private abortOpenForms(): void {
+    for (const controller of this.openForms) controller.abort()
+  }
+
+  // A handled prompt is an extension command, so what it notified is its output.
+  private releaseNotifications(held: PiRpcEvent[], handled: boolean): void {
+    if (this.heldNotifications === held) this.heldNotifications = null
+    for (const ev of held.splice(0)) {
+      if (handled) this.emitNotifyText(ev)
+      else this.sendNotice(extensionNotifyNotice(ev))
+    }
+  }
+
+  private emitNotifyText(ev: PiRpcEvent): void {
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: stringProp(ev, 'message') ?? 'Pi notification' } satisfies ContentBlock,
+      _meta: { piAcp: { notify: { level: stringProp(ev, 'notifyType') ?? 'info' } } }
+    })
   }
 
   /**
@@ -935,6 +1006,7 @@ export class PiAcpSession {
   private cleanupToolCall(toolCallId: string): void {
     this.currentToolCalls.delete(toolCallId)
     this.toolCallsAwaitingOutput.delete(toolCallId)
+    this.executingToolCalls.delete(toolCallId)
     this.toolCallsHeldByDialog.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
     this.fileMutationToolCallIds.delete(toolCallId)
@@ -964,11 +1036,15 @@ export class PiAcpSession {
     // Completion is normally determined by pi events, not the RPC response: retry,
     // compaction, or queued continuations may emit multiple `agent_end` events before
     // `agent_settled`. Input handled without model work emits no `agent_settled`.
+    const held: PiRpcEvent[] = []
+    this.heldNotifications = held
     this.proc.prompt(t.message, t.images).then(
       disposition => {
+        this.releaseNotifications(held, disposition === 'handled')
         if (disposition === 'handled') this.settleTurnGuarded(turn, true)
       },
       err => {
+        this.releaseNotifications(held, false)
         if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
         const error = toPromptError(err)
         this.settleTurns(this.cancelRequested ? undefined : error)
@@ -1136,6 +1212,7 @@ export class PiAcpSession {
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
         this.toolCallsAwaitingOutput.add(toolCallId)
+        this.executingToolCalls.add(toolCallId)
         let line: number | undefined
 
         if (isBashTool(toolName)) {
@@ -1290,6 +1367,9 @@ export class PiAcpSession {
           ...(hasStructuredDiff ? {} : { rawOutput: result })
         })
 
+        const planEntries = isError ? null : todoPlanEntries(stringProp(ev, 'toolName') ?? '', result)
+        if (planEntries) this.emit(planUpdate(planEntries, this.clientFeatures.plan))
+
         this.cleanupToolCall(toolCallId)
         break
       }
@@ -1325,6 +1405,8 @@ export class PiAcpSession {
       }
 
       case 'auto_retry_start': {
+        const title = formatAutoRetryMessage({ ...ev, errorMessage: undefined })
+        if (this.sendNotice(autoRetryStartNotice(title, ev))) break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: formatAutoRetryMessage(ev) } satisfies ContentBlock
@@ -1350,6 +1432,7 @@ export class PiAcpSession {
           break
         }
         if (ev.success !== true) break
+        if (this.sendNotice(autoRetrySucceededNotice(ev))) break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'Retry finished, resuming.' } satisfies ContentBlock
@@ -1359,6 +1442,15 @@ export class PiAcpSession {
 
       case 'compaction_start':
       case 'auto_compaction_start': {
+        if (this.clientFeatures.compaction) {
+          this.activeCompactionId = crypto.randomUUID()
+          this.emit({
+            sessionUpdate: 'compaction_update',
+            compactionId: this.activeCompactionId,
+            status: 'in_progress'
+          })
+          break
+        }
         if (ev.reason === 'manual') break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
@@ -1373,6 +1465,11 @@ export class PiAcpSession {
       case 'compaction_end':
       case 'auto_compaction_end': {
         this.usageVersion++
+        if (this.clientFeatures.compaction) {
+          const compactionId = this.activeCompactionId ?? crypto.randomUUID()
+          this.activeCompactionId = null
+          this.emit(compactionUpdate(compactionId, ev))
+        }
         if (ev.reason === 'manual') break
         if (ev.aborted === true) {
           if (this.pendingTurn) this.pendingTurn.error = toPromptError('Compaction was cancelled.')
@@ -1383,6 +1480,7 @@ export class PiAcpSession {
           break
         }
         if (!ev.result) break
+        if (this.clientFeatures.compaction) break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: {
@@ -1501,6 +1599,13 @@ export class PiAcpSession {
       return
     }
 
+    if (method === 'notify' && this.clientFeatures.notices) {
+      if (this.heldNotifications) this.heldNotifications.push(ev)
+      else this.sendNotice(extensionNotifyNotice(ev))
+      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return
+    }
+
     if (method === 'notify') {
       this.emit({
         sessionUpdate: 'agent_message_chunk',
@@ -1515,6 +1620,10 @@ export class PiAcpSession {
   }
 
   private async cancelTextDialog(id: string, method: string | null): Promise<void> {
+    if (this.sendNotice(unsupportedUiRequestNotice(String(method)))) {
+      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return
+    }
     this.emit({
       sessionUpdate: 'agent_message_chunk',
       content: {
@@ -1536,10 +1645,21 @@ export class PiAcpSession {
       return null
     }
 
+    // Registered before the flush, so a cancel during it still closes the form.
+    const controller = new AbortController()
+    this.openForms.add(controller)
     await this.flushEmits()
+    // pi resolves a timed-out dialog itself, so close the client's form too.
+    const timeout = ev.timeout
+    const timer =
+      typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0
+        ? setTimeout(() => controller.abort(), Math.min(timeout, 2 ** 31 - 1))
+        : undefined
+    const [toolCallId] = this.executingToolCalls
+    const request = this.executingToolCalls.size === 1 ? { ...form.request, toolCallId } : form.request
     let res: Awaited<ReturnType<AcpClient['createElicitation']>>
     try {
-      res = await this.conn.createElicitation(form.request)
+      res = await this.conn.createElicitation(request, controller.signal)
     } catch (e) {
       if (e instanceof RequestError && e.code === METHOD_NOT_FOUND) {
         // -32601 means this client can't do forms after all; stop asking in every session.
@@ -1548,6 +1668,9 @@ export class PiAcpSession {
       }
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
       return false
+    } finally {
+      clearTimeout(timer)
+      this.openForms.delete(controller)
     }
 
     // Not `CreateElicitationResponse.isAccept`: it rejects null field values, which `answer` reads as empty.

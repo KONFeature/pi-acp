@@ -28,6 +28,11 @@ import {
   type ForkSessionResponse
 } from '@agentclientprotocol/sdk/unstable'
 import { getAuthMethods } from './auth.js'
+import { NO_CLIENT_FEATURES, clientFeaturesFrom, type ClientFeatures } from './client-features.js'
+import { updateAvailableNotice } from './translate/notice.js'
+import { compactionUpdate } from './translate/pi-compaction.js'
+import { planUpdate, todoPlanEntries } from './translate/plan.js'
+import type { PlanEntry } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient } from './connection.js'
 import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
@@ -68,6 +73,8 @@ type AdvertisedModel = {
 
 const MODEL_CONFIG_ID = 'model'
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
+const AUTO_COMPACTION_CONFIG_ID = 'auto_compaction'
+const AUTO_RETRY_CONFIG_ID = 'auto_retry'
 
 // pi's terminal trims input before looking for a command; its RPC prompt and steer do not.
 function commandText(message: string): string {
@@ -163,6 +170,8 @@ export class PiAcpAgent {
 
   // Whether the client advertised form elicitation at initialize.
   private readonly clientFormElicitation: FormElicitationSupport = { enabled: false }
+
+  private clientFeatures: ClientFeatures = NO_CLIENT_FEATURES
 
   constructor(conn: AcpClient, _config?: unknown) {
     this.conn = conn
@@ -268,6 +277,7 @@ export class PiAcpAgent {
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
         proc,
+        clientFeatures: this.clientFeatures,
         formElicitation: this.clientFormElicitation
       })
       if (opts?.announce !== false) session.announce()
@@ -294,11 +304,12 @@ export class PiAcpAgent {
     const supportedVersion = 1
     const requested = params.protocolVersion
     this.clientFormElicitation.enabled = Boolean(params.clientCapabilities?.elicitation?.form)
+    this.clientFeatures = clientFeaturesFrom(params.clientCapabilities)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
       agentInfo: {
-        name: pkg.name ?? 'pi-acp',
+        name: 'pi-acp',
         title: 'pi ACP adapter',
         version: pkg.version ?? '0.0.0'
       },
@@ -353,6 +364,7 @@ export class PiAcpAgent {
       mcpServers: params.mcpServers,
       conn: this.conn,
       piCommand: process.env.PI_ACP_PI_COMMAND,
+      clientFeatures: this.clientFeatures,
       formElicitation: this.clientFormElicitation
     })
 
@@ -429,7 +441,11 @@ export class PiAcpAgent {
     const piCommands = await piCommandsPromise
 
     const piVersion = await piVersionPromise
-    const updateNotice = await updateNoticePromise
+    let updateNotice = await updateNoticePromise
+    // Held by the session until announced, so it follows the startup info.
+    if (updateNotice && this.clientFeatures.notices && session.sendNotice(updateAvailableNotice(updateNotice))) {
+      updateNotice = null
+    }
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
@@ -576,6 +592,12 @@ export class PiAcpAgent {
       if (cmd === 'compact') {
         const customInstructions = args.join(' ').trim() || undefined
         const res = await session.proc.compact(customInstructions)
+
+        // pi's manual compaction events produce the entry; deliver them before answering the prompt.
+        if (session.clientFeatures.compaction) {
+          await session.publishContextUsage()
+          return { stopReason: 'end_turn' }
+        }
 
         const r: any = res && typeof res === 'object' ? (res as any) : null
         const tokensBefore = typeof r?.tokensBefore === 'number' ? r.tokensBefore : null
@@ -981,6 +1003,9 @@ export class PiAcpAgent {
         }
 
         await session.proc.setAutoCompaction(enabled)
+        if (typeof session.proc.autoRetryEnabled === 'boolean') {
+          await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+        }
 
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
@@ -1114,9 +1139,17 @@ export class PiAcpAgent {
       // A toolResult message carries only the output; the call's arguments live on the assistant
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
       const toolInputs = new Map<string, unknown>()
+      let plan: PlanEntry[] | null = null
 
       for (const m of messages) {
         const role = String(m?.role ?? '')
+
+        if (role === 'compactionSummary' && session.clientFeatures.compaction) {
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: compactionUpdate(`pi-compaction-${m.timestamp}`, { result: m })
+          })
+        }
 
         if (role === 'user') {
           const text = normalizePiMessageText(m?.content)
@@ -1159,6 +1192,7 @@ export class PiAcpAgent {
           const toolInput = toolInputs.get(toolCallId)
           const isError = Boolean((m as any)?.isError)
           const isBash = isBashTool(toolName)
+          if (!isError) plan = todoPlanEntries(toolName, m) ?? plan
 
           if (isBash) {
             const text = bashResultText(m)
@@ -1218,6 +1252,13 @@ export class PiAcpAgent {
             }
           })
         }
+      }
+
+      if (plan?.length) {
+        await this.conn.sessionUpdate({
+          sessionId: session.sessionId,
+          update: planUpdate(plan, this.clientFeatures.plan)
+        })
       }
 
       // pi's own output since the restore, e.g. an extension's session_start message, follows the
@@ -1302,8 +1343,11 @@ export class PiAcpAgent {
         mcpServers: params.mcpServers ?? [],
         conn: this.conn,
         proc,
+        clientFeatures: this.clientFeatures,
         formElicitation: this.clientFormElicitation
       })
+      // The session decides whether toggles are shown, after the configuration was read.
+      configuration.configOptions.push(...toggleConfigOptions(state, proc))
       this.freshForks.add(forkId)
       this.lastSessionCwd = params.cwd
 
@@ -1395,6 +1439,17 @@ export class PiAcpAgent {
     const configId = String(params.configId)
     let modelChanged = false
 
+    if (configId === AUTO_COMPACTION_CONFIG_ID || configId === AUTO_RETRY_CONFIG_ID) {
+      if (typeof params.value !== 'boolean') {
+        throw RequestError.invalidParams(`Expected boolean value for config option: ${configId}`)
+      }
+      if (configId === AUTO_COMPACTION_CONFIG_ID) await session.proc.setAutoCompaction(params.value)
+      else await session.proc.setAutoRetry(params.value)
+      return {
+        configOptions: await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+      }
+    }
+
     if (typeof params.value !== 'string') {
       throw RequestError.invalidParams(`Expected string value for config option: ${configId}`)
     }
@@ -1478,7 +1533,7 @@ async function getSessionConfiguration(
   const [models, modes] = await Promise.all([getModelState(proc, { ...pre, state }), getThinkingState(proc, { state })])
 
   return {
-    configOptions: buildConfigOptions({ models, modes }),
+    configOptions: [...buildConfigOptions({ models, modes }), ...toggleConfigOptions(state, proc)],
     models,
     modes
   }
@@ -1531,6 +1586,27 @@ function buildConfigOptions(state: {
   }
 
   return configOptions
+}
+
+/** Boolean toggles; the session leaves autoRetryEnabled null for clients that can't show them. */
+function toggleConfigOptions(state: any, proc: PiRpcProcess): SessionConfigOption[] {
+  if (typeof proc.autoRetryEnabled !== 'boolean') return []
+  return [
+    {
+      type: 'boolean',
+      id: AUTO_COMPACTION_CONFIG_ID,
+      name: 'Auto-compaction',
+      description: "Compact the context automatically near the model's limit (saved in pi's global settings)",
+      currentValue: state?.autoCompactionEnabled !== false
+    },
+    {
+      type: 'boolean',
+      id: AUTO_RETRY_CONFIG_ID,
+      name: 'Auto-retry',
+      description: "Retry automatically on overload, rate limit and server errors (saved in pi's global settings)",
+      currentValue: proc.autoRetryEnabled
+    }
+  ]
 }
 
 // Clients may reject a model whose display name is blank or equal to its id

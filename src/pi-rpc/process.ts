@@ -68,6 +68,7 @@ type PiRpcCommand =
   // Compaction
   | { type: 'compact'; id?: string; customInstructions?: string }
   | { type: 'set_auto_compaction'; id?: string; enabled: boolean }
+  | { type: 'set_auto_retry'; id?: string; enabled: boolean }
   // Session
   | { type: 'get_session_stats'; id?: string }
   | { type: 'set_session_name'; id?: string; name: string }
@@ -134,6 +135,9 @@ type SpawnParams = {
 }
 
 export class PiRpcProcess {
+  /** pi's auto-retry setting, which get_state does not report; null when the client can't show toggles. */
+  autoRetryEnabled: boolean | null = null
+
   private readonly child: ChildProcessWithoutNullStreams
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
@@ -461,6 +465,12 @@ export class PiRpcProcess {
   async setAutoCompaction(enabled: boolean): Promise<void> {
     const res = await this.request({ type: 'set_auto_compaction', enabled })
     if (!res.success) throw new Error(`pi set_auto_compaction failed: ${res.error ?? JSON.stringify(res.data)}`)
+  }
+
+  async setAutoRetry(enabled: boolean): Promise<void> {
+    const res = await this.request({ type: 'set_auto_retry', enabled })
+    if (!res.success) throw new Error(`pi set_auto_retry failed: ${res.error ?? JSON.stringify(res.data)}`)
+    this.autoRetryEnabled = enabled
   }
 
   async getSessionStats(timeoutMs?: number): Promise<PiSessionStats> {

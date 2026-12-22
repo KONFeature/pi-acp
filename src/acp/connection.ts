@@ -16,14 +16,19 @@ import { PiAcpAgent } from './agent.js'
 export interface AcpClient {
   sessionUpdate(params: SessionNotification): Promise<void>
   requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>
-  createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse>
+  createElicitation(params: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse>
 }
 
 function toAcpClient(client: AgentContext): AcpClient {
   return {
     sessionUpdate: params => client.notify(methods.client.session.update, params),
     requestPermission: params => client.request(methods.client.session.requestPermission, params),
-    createElicitation: params => client.request(methods.client.elicitation.create, params)
+    createElicitation: (params, signal) =>
+      client.request(
+        methods.client.elicitation.create,
+        params,
+        signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : {}
+      )
   }
 }
 
